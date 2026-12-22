@@ -1,0 +1,50 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: database-autoscaler
+  namespace: clickhouse-lab
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: database-autoscaler
+  namespace: clickhouse-lab
+rules:
+- apiGroups: ["autoscaling.example.io"]
+  resources: ["databaseautoscalers"]
+  verbs: ["list", "watch"]
+- apiGroups: ["autoscaling.example.io"]
+  resources: ["databaseautoscalers/status"]
+  verbs: ["patch"]
+- apiGroups: ["clickhouse.com"]
+  resources: ["clickhouseclusters"]
+  verbs: ["get", "patch"]
+- apiGroups: ["metrics.k8s.io"]
+  resources: ["pods"]
+  verbs: ["list"]
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["list"]
+# The ClickHouse adapter reads only the operator-generated management password.
+# Change this resourceName when targetRef.name is not "analytics".
+- apiGroups: [""]
+  resources: ["secrets"]
+  resourceNames: ["analytics-clickhouse"]
+  verbs: ["get"]
+- apiGroups: [""]
+  resources: ["services/proxy"]
+  verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: database-autoscaler
+  namespace: clickhouse-lab
+subjects:
+- kind: ServiceAccount
+  name: database-autoscaler
+  namespace: clickhouse-lab
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: database-autoscaler

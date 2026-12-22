@@ -1,0 +1,28 @@
+apiVersion: autoscaling.example.io/v1alpha1
+kind: DatabaseAutoscaler
+metadata:
+  name: analytics-autoscaler
+  namespace: clickhouse-lab
+spec:
+  targetRef:
+    apiVersion: clickhouse.com/v1alpha1
+    kind: ClickHouseCluster
+    name: analytics
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    cpu:
+      targetMillicores: 600
+      maxAgeSeconds: 60
+  reconcileIntervalSeconds: 15
+  mode: Apply
+  scaleDown:
+    enabled:
+    stabilizationWindowSeconds: 60
+    cooldownSeconds: 60
+  scheduledScaling:
+    enabled: false
+    windows:
+    - schedule: "0 8 * * 1-5"
+      replicas: 5
+      durationSeconds: 3600

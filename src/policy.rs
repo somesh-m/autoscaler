@@ -5,6 +5,7 @@ pub struct ScalingPolicy {
     pub min_units: u32,
     pub max_units: u32,
     pub target_cpu_millis_per_unit: f64,
+    pub max_scale_down_step: u32,
 }
 
 impl ScalingPolicy {
@@ -19,12 +20,26 @@ impl ScalingPolicy {
             "target CPU must be finite and positive"
         );
         ensure!(
+            self.max_scale_down_step > 0,
+            "maximum scale-down step must be positive"
+        );
+        ensure!(
             total_cpu_millis.is_finite() && total_cpu_millis >= 0.0,
             "total CPU must be finite and non-negative"
         );
 
         let desired = (total_cpu_millis / self.target_cpu_millis_per_unit).ceil() as u32;
         Ok(desired.clamp(self.min_units, self.max_units))
+    }
+
+    pub fn bounded_desired_units(
+        &self,
+        current_units: u32,
+        total_cpu_millis: f64,
+    ) -> Result<(u32, u32)> {
+        let calculated = self.desired_units(total_cpu_millis)?;
+        let minimum_after_step = current_units.saturating_sub(self.max_scale_down_step);
+        Ok((calculated, calculated.max(minimum_after_step)))
     }
 }
 
@@ -37,6 +52,7 @@ mod tests {
             min_units: 2,
             max_units: 6,
             target_cpu_millis_per_unit: 700.0,
+            max_scale_down_step: 1,
         }
     }
 
@@ -60,9 +76,21 @@ mod tests {
             target_cpu_millis_per_unit: 0.0,
             ..policy()
         };
+        let invalid_step = ScalingPolicy {
+            max_scale_down_step: 0,
+            ..policy()
+        };
         assert!(invalid_bounds.desired_units(1000.0).is_err());
         assert!(invalid_target.desired_units(1000.0).is_err());
+        assert!(invalid_step.desired_units(1000.0).is_err());
         assert!(policy().desired_units(f64::NAN).is_err());
         assert!(policy().desired_units(-1.0).is_err());
+    }
+
+    #[test]
+    fn limits_scale_down_to_one_unit_per_decision() {
+        assert_eq!(policy().bounded_desired_units(5, 100.0).unwrap(), (2, 4));
+        assert_eq!(policy().bounded_desired_units(3, 100.0).unwrap(), (2, 2));
+        assert_eq!(policy().bounded_desired_units(3, 2998.58).unwrap(), (5, 5));
     }
 }

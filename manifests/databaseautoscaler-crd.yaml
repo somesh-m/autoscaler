@@ -1,0 +1,292 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: databaseautoscalers.autoscaling.example.io
+spec:
+  group: autoscaling.example.io
+  names:
+    kind: DatabaseAutoscaler
+    plural: databaseautoscalers
+    shortNames:
+    - dba
+    singular: databaseautoscaler
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for DatabaseAutoscalerSpec via `CustomResource`
+        properties:
+          spec:
+            properties:
+              maxReplicas:
+                format: int32
+                minimum: 1.0
+                type: integer
+              metrics:
+                properties:
+                  cpu:
+                    properties:
+                      maxAgeSeconds:
+                        default: 60
+                        format: int32
+                        maximum: 3600.0
+                        minimum: 5.0
+                        type: integer
+                      targetMillicores:
+                        format: double
+                        minimum: 1e-6
+                        type: number
+                    required:
+                    - targetMillicores
+                    type: object
+                required:
+                - cpu
+                type: object
+              minReplicas:
+                format: int32
+                minimum: 1.0
+                type: integer
+              mode:
+                default: Observe
+                enum:
+                - Observe
+                - Apply
+                type: string
+              reconcileIntervalSeconds:
+                default: 30
+                format: int32
+                maximum: 3600.0
+                minimum: 5.0
+                type: integer
+              scaleDown:
+                default:
+                  cooldownSeconds: 300
+                  enabled: false
+                  stabilizationWindowSeconds: 300
+                properties:
+                  cooldownSeconds:
+                    default: 300
+                    format: int32
+                    maximum: 86400.0
+                    minimum: 30.0
+                    type: integer
+                  enabled:
+                    default: false
+                    type: boolean
+                  stabilizationWindowSeconds:
+                    default: 300
+                    format: int32
+                    maximum: 86400.0
+                    minimum: 30.0
+                    type: integer
+                type: object
+              scheduledScaling:
+                default:
+                  enabled: false
+                  windows: []
+                properties:
+                  enabled:
+                    default: false
+                    description: Enable UTC replica floors. CPU-based scaling remains active when disabled.
+                    type: boolean
+                  windows:
+                    default: []
+                    description: Overlapping windows use the highest active replica floor.
+                    items:
+                      properties:
+                        durationSeconds:
+                          format: int32
+                          maximum: 86400.0
+                          minimum: 1.0
+                          type: integer
+                        replicas:
+                          format: int32
+                          minimum: 1.0
+                          type: integer
+                        schedule:
+                          description: Standard five-field cron expression interpreted in UTC.
+                          type: string
+                      required:
+                      - durationSeconds
+                      - replicas
+                      - schedule
+                      type: object
+                    type: array
+                type: object
+              targetRef:
+                properties:
+                  apiVersion:
+                    type: string
+                  kind:
+                    type: string
+                  name:
+                    minLength: 1
+                    type: string
+                required:
+                - apiVersion
+                - kind
+                - name
+                type: object
+            required:
+            - maxReplicas
+            - metrics
+            - minReplicas
+            - targetRef
+            type: object
+          status:
+            nullable: true
+            properties:
+              conditions:
+                items:
+                  properties:
+                    lastTransitionTime:
+                      type: string
+                    message:
+                      type: string
+                    observedGeneration:
+                      format: int64
+                      type: integer
+                    reason:
+                      type: string
+                    status:
+                      type: string
+                    type:
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - observedGeneration
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              currentConfiguredReplicas:
+                format: int32
+                nullable: true
+                type: integer
+              healthyReplicas:
+                format: int32
+                nullable: true
+                type: integer
+              lastMetricObservationTime:
+                nullable: true
+                type: string
+              lastScalingRequestTime:
+                nullable: true
+                type: string
+              lowLoadSince:
+                nullable: true
+                type: string
+              observedCpuMillicores:
+                format: double
+                nullable: true
+                type: number
+              observedGeneration:
+                format: int64
+                nullable: true
+                type: integer
+              observedReplicas:
+                format: int32
+                nullable: true
+                type: integer
+              operationJournal:
+                items:
+                  properties:
+                    acceptedResourceVersion:
+                      nullable: true
+                      type: string
+                    createdAt:
+                      type: string
+                    desiredReplicas:
+                      format: int32
+                      type: integer
+                    direction:
+                      enum:
+                      - ScaleUp
+                      - ScaleDown
+                      type: string
+                    fromReplicas:
+                      format: int32
+                      type: integer
+                    id:
+                      type: string
+                    observedCpuMillicores:
+                      format: double
+                      nullable: true
+                      type: number
+                    phase:
+                      enum:
+                      - Planned
+                      - Converging
+                      - Succeeded
+                      - Failed
+                      - Cancelled
+                      type: string
+                    reason:
+                      type: string
+                    updatedAt:
+                      type: string
+                    warnings:
+                      items:
+                        properties:
+                          affectedResources:
+                            items:
+                              type: string
+                            type: array
+                          code:
+                            type: string
+                          message:
+                            type: string
+                        required:
+                        - code
+                        - message
+                        type: object
+                      type: array
+                  required:
+                  - createdAt
+                  - desiredReplicas
+                  - direction
+                  - fromReplicas
+                  - id
+                  - phase
+                  - reason
+                  - updatedAt
+                  type: object
+                type: array
+              recommendedReplicas:
+                format: int32
+                nullable: true
+                type: integer
+              warnings:
+                default: []
+                items:
+                  properties:
+                    affectedResources:
+                      items:
+                        type: string
+                      type: array
+                    code:
+                      type: string
+                    message:
+                      type: string
+                  required:
+                  - code
+                  - message
+                  type: object
+                type: array
+            type: object
+        required:
+        - spec
+        title: DatabaseAutoscaler
+        type: object
+        x-kubernetes-validations:
+        - rule: self.spec.minReplicas <= self.spec.maxReplicas
+        - rule: self.spec.targetRef.apiVersion == 'clickhouse.com/v1alpha1' && self.spec.targetRef.kind == 'ClickHouseCluster'
+        - rule: '!has(self.spec.scheduledScaling) || !has(self.spec.scheduledScaling.windows) || self.spec.scheduledScaling.windows.all(window, window.replicas >= self.spec.minReplicas && window.replicas <= self.spec.maxReplicas)'
+        - rule: '!has(self.spec.scheduledScaling) || !self.spec.scheduledScaling.enabled || (has(self.spec.scheduledScaling.windows) && size(self.spec.scheduledScaling.windows) > 0)'
+    served: true
+    storage: true
+    subresources:
+      status: {}

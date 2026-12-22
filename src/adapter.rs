@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use anyhow::Result;
 use async_trait::async_trait;
 
@@ -5,12 +7,15 @@ use async_trait::async_trait;
 pub struct MetricTarget {
     pub namespace: String,
     pub label_selector: String,
-    pub expected_units: u32,
+    pub pod_names: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Observation {
     pub configured_units: u32,
+    pub observed_units: Option<u32>,
+    pub healthy_units: Option<u32>,
+    pub operation_in_progress: bool,
     pub resource_version: String,
     pub metric_target: MetricTarget,
 }
@@ -19,6 +24,7 @@ pub struct Observation {
 pub struct ScaleRequest {
     pub current_units: u32,
     pub desired_units: u32,
+    pub min_units: u32,
     pub max_units: u32,
     pub total_cpu_millis: f64,
     pub resource_version: String,
@@ -26,9 +32,17 @@ pub struct ScaleRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScalingWarning {
+    pub code: String,
+    pub message: String,
+    pub affected_resources: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScaleRequestOutcome {
     DryRun,
     NoChange,
+    Blocked { reason: String },
     Applied { resource_version: String },
 }
 
@@ -42,5 +56,8 @@ pub enum ActuationMode {
 pub trait ScalingAdapter: Send + Sync {
     fn name(&self) -> &'static str;
     async fn observe(&self) -> Result<Observation>;
+    async fn scaling_warnings(&self, _request: &ScaleRequest) -> Result<Vec<ScalingWarning>> {
+        Ok(Vec::new())
+    }
     async fn request_scale(&self, request: &ScaleRequest) -> Result<ScaleRequestOutcome>;
 }
