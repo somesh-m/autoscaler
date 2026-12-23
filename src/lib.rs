@@ -6,3 +6,4 @@ pub mod crd;
 pub mod metrics;
 pub mod operator;
 pub mod policy;
+pub mod prometheus;

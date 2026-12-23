@@ -25,8 +25,9 @@ use crate::{
         AutoscalerCondition, AutoscalerWarning, DatabaseAutoscaler, DatabaseAutoscalerStatus,
         OperationMode, ScalingDirection, ScalingOperation, ScalingOperationPhase,
     },
-    metrics::{KubernetesMetricsProvider, MetricsProvider, WorkloadMetrics},
+    metrics::{MetricsProvider, WorkloadMetrics},
     policy::ScalingPolicy,
+    prometheus::Prometheus,
 };
 
 const MAX_OPERATION_JOURNAL_ENTRIES: usize = 20;
@@ -41,6 +42,7 @@ pub enum OperatorError {
 }
 
 pub struct OperatorContext {
+    prometheus: Prometheus,
     client: Client,
     namespace: String,
     failures: Mutex<HashMap<String, u32>>,
@@ -51,9 +53,10 @@ struct Evaluation {
     status: DatabaseAutoscalerStatus,
 }
 
-pub async fn run(client: Client, namespace: &str) {
+pub async fn run(client: Client, namespace: &str, prometheus: Prometheus) {
     let resources = Api::<DatabaseAutoscaler>::namespaced(client.clone(), namespace);
     let context = Arc::new(OperatorContext {
+        prometheus,
         client,
         namespace: namespace.to_owned(),
         failures: Mutex::new(HashMap::new()),
@@ -100,16 +103,21 @@ async fn reconcile(
         return Ok(Action::requeue(interval));
     }
 
-    let adapter = create_adapter(context.client.clone(), &context.namespace, &resource.spec)?;
-    let metrics = KubernetesMetricsProvider::new(context.client.clone());
-    let evaluation = match evaluate_resource(&resource, adapter.as_ref(), &metrics, now).await {
-        Ok(evaluation) => evaluation,
-        Err(error) => {
-            let status = failure_status(&resource, "ReconcileError", &error.to_string(), now);
-            patch_status(&context, &resource, &status).await?;
-            return Err(OperatorError::Reconcile(error));
-        }
-    };
+    let (adapter, metrics) = create_adapter(
+        context.client.clone(),
+        &context.namespace,
+        &resource.spec,
+        context.prometheus.clone(),
+    )?;
+    let evaluation =
+        match evaluate_resource(&resource, adapter.as_ref(), metrics.as_ref(), now).await {
+            Ok(evaluation) => evaluation,
+            Err(error) => {
+                let status = failure_status(&resource, "ReconcileError", &error.to_string(), now);
+                patch_status(&context, &resource, &status).await?;
+                return Err(OperatorError::Reconcile(error));
+            }
+        };
 
     patch_status(&context, &resource, &evaluation.status).await?;
     reset_failures(&context, &key);
@@ -261,6 +269,41 @@ where
     status.observed_generation = Some(generation);
     status.warnings.clear();
 
+    // A topology can be measurable without supporting the policy's unit
+    // semantics. This also takes precedence over replaying a journaled plan.
+    if let Some(reason) = &observation.observation_only_reason {
+        status.low_load_since = None;
+        status.recommended_replicas = None;
+        if !observation.operation_in_progress {
+            let metrics = metrics_provider.collect(&observation.metric_target).await?;
+            validate_metric_freshness(&metrics, now, resource.spec.metrics.cpu.max_age_seconds)?;
+            status.observed_cpu_millicores = Some(metrics.total_cpu_millis);
+            status.last_metric_observation_time = Some(metrics.observed_at);
+        }
+        set_conditions(
+            &mut status,
+            vec![
+                condition(
+                    "Scaling",
+                    "False",
+                    "ObservationOnly",
+                    reason,
+                    generation,
+                    now,
+                ),
+                condition(
+                    "Ready",
+                    "False",
+                    "UnsupportedScalingTopology",
+                    reason,
+                    generation,
+                    now,
+                ),
+            ],
+        );
+        return Ok(Evaluation { status });
+    }
+
     if let Some(active_index) = status
         .operation_journal
         .iter()
@@ -270,6 +313,7 @@ where
         reconcile_active_operation(
             resource,
             adapter,
+            metrics_provider,
             &observation,
             &mut status,
             active_index,
@@ -386,7 +430,7 @@ where
             metrics.total_cpu_millis,
             reason.clone(),
         );
-        status.warnings = assess_warnings(adapter, &request).await?;
+        status.warnings = assess_warnings(adapter, &request, &observation.metric_target).await?;
         log_warnings(&status.warnings);
     }
 
@@ -574,9 +618,10 @@ where
     Ok(Evaluation { status })
 }
 
-async fn reconcile_active_operation<A: ScalingAdapter + ?Sized>(
+async fn reconcile_active_operation<A: ScalingAdapter + ?Sized, M: MetricsProvider + ?Sized>(
     resource: &DatabaseAutoscaler,
     adapter: &A,
+    metrics_provider: &M,
     observation: &Observation,
     status: &mut DatabaseAutoscalerStatus,
     operation_index: usize,
@@ -764,17 +809,48 @@ async fn reconcile_active_operation<A: ScalingAdapter + ?Sized>(
         return Ok(());
     }
 
+    // A persisted plan can outlive its scrape or the pods that produced it.
+    // Only re-read before submitting a request, never while tracking convergence.
+    let current = metrics_provider.collect(&observation.metric_target).await?;
+    validate_metric_freshness(&current, now, resource.spec.metrics.cpu.max_age_seconds)?;
+    let recommendation = recommend_capacity(
+        resource,
+        observation.configured_units,
+        current.total_cpu_millis,
+        now,
+    )?;
+    status.observed_cpu_millicores = Some(current.total_cpu_millis);
+    status.last_metric_observation_time = Some(current.observed_at);
+    status.recommended_replicas = Some(recommendation.recommended);
+    if recommendation.desired != operation.desired_replicas {
+        let entry = &mut status.operation_journal[operation_index];
+        entry.phase = ScalingOperationPhase::Cancelled;
+        entry.updated_at = now.to_rfc3339();
+        set_conditions(
+            status,
+            vec![condition(
+                "Scaling",
+                "False",
+                "OperationCancelled",
+                "current CPU no longer supports the journaled request",
+                generation,
+                now,
+            )],
+        );
+        return Ok(());
+    }
+
     let request = ScaleRequest {
         current_units: operation.from_replicas,
         desired_units: operation.desired_replicas,
         min_units: resource.spec.min_replicas,
         max_units: resource.spec.max_replicas,
-        total_cpu_millis: operation.observed_cpu_millicores.unwrap_or_default(),
+        total_cpu_millis: current.total_cpu_millis,
         resource_version: observation.resource_version.clone(),
         reason: operation.reason.clone(),
     };
     // Inspect before mutation so an inventory error still prevents a patch.
-    let warnings = assess_warnings(adapter, &request).await?;
+    let warnings = assess_warnings(adapter, &request, &observation.metric_target).await?;
     let outcome = adapter.request_scale(&request).await?;
 
     let journal_entry = &mut status.operation_journal[operation_index];
@@ -924,8 +1000,9 @@ fn scale_request(
 async fn assess_warnings<A: ScalingAdapter + ?Sized>(
     adapter: &A,
     request: &ScaleRequest,
+    target: &crate::adapter::MetricTarget,
 ) -> Result<Vec<AutoscalerWarning>> {
-    let warnings = adapter.scaling_warnings(request).await?;
+    let warnings = adapter.scaling_warnings(request, target).await?;
     Ok(warnings.into_iter().map(autoscaler_warning).collect())
 }
 
@@ -1089,7 +1166,11 @@ mod tests {
             self.0.observe().await
         }
 
-        async fn scaling_warnings(&self, request: &ScaleRequest) -> Result<Vec<ScalingWarning>> {
+        async fn scaling_warnings(
+            &self,
+            request: &ScaleRequest,
+            _target: &MetricTarget,
+        ) -> Result<Vec<ScalingWarning>> {
             if request.desired_units < request.current_units {
                 return Ok(vec![ScalingWarning {
                     code: "NonReplicatedTableDataLossOnScaleDown".into(),
@@ -1119,7 +1200,11 @@ mod tests {
             self.0.observe().await
         }
 
-        async fn scaling_warnings(&self, _request: &ScaleRequest) -> Result<Vec<ScalingWarning>> {
+        async fn scaling_warnings(
+            &self,
+            _request: &ScaleRequest,
+            _target: &MetricTarget,
+        ) -> Result<Vec<ScalingWarning>> {
             anyhow::bail!("table inventory unavailable")
         }
 
@@ -1186,12 +1271,12 @@ mod tests {
             configured_units: current,
             observed_units: Some(current),
             healthy_units: Some(current),
+            observation_only_reason: None,
             operation_in_progress: progressing,
             resource_version: "123".into(),
             metric_target: MetricTarget {
                 namespace: "clickhouse-lab".into(),
-                label_selector: "app=analytics-clickhouse".into(),
-                pod_names: (0..current).map(|id| format!("pod-{id}")).collect(),
+                pods: Default::default(),
             },
         }
     }
@@ -1269,6 +1354,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn journal_replay_requires_fresh_matching_metrics_and_scalable_topology() {
+        let mut adapter = FakeAdapter {
+            observation: observation(3, false),
+            outcome: Err("unexpected request"),
+            requests: AtomicU32::new(0),
+        };
+        let mut configured = resource(OperationMode::Apply);
+        configured.status = Some(
+            evaluate_resource(&configured, &adapter, &metrics(3000.), now())
+                .await
+                .unwrap()
+                .status,
+        );
+        for unavailable in [
+            FakeMetrics(Err("Prometheus down")),
+            metrics_at(3000., now() - chrono::Duration::seconds(61)),
+        ] {
+            assert!(
+                evaluate_resource(&configured, &adapter, &unavailable, now())
+                    .await
+                    .is_err()
+            );
+        }
+        let changed = evaluate_resource(&configured, &adapter, &metrics(100.), now())
+            .await
+            .unwrap();
+        assert_eq!(
+            changed.status.operation_journal[0].phase,
+            ScalingOperationPhase::Cancelled
+        );
+        adapter.observation.observation_only_reason = Some("unsupported layout".into());
+        let blocked = evaluate_resource(&configured, &adapter, &metrics(3200.), now())
+            .await
+            .unwrap();
+        assert_eq!(blocked.status.observed_cpu_millicores, Some(3200.));
+        assert_eq!(blocked.status.recommended_replicas, None);
+        assert_eq!(blocked.status.conditions[0].reason, "ObservationOnly");
+        assert_eq!(adapter.requests.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn adapter_warnings_are_persisted_in_status_and_operation_journal() {
         let adapter = WarningAdapter(FakeAdapter {
             observation: observation(3, false),
@@ -1317,6 +1443,29 @@ mod tests {
 
         assert!(result.unwrap_err().to_string().contains("table inventory"));
         assert_eq!(adapter.0.requests.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn inventory_failure_after_planning_prevents_any_patch() {
+        let adapter = FakeAdapter {
+            observation: observation(3, false),
+            outcome: Err("unexpected scale request"),
+            requests: AtomicU32::new(0),
+        };
+        let mut policy = resource(OperationMode::Apply);
+        let cpu = metrics(2998.58);
+        policy.status = Some(
+            evaluate_resource(&policy, &adapter, &cpu, now())
+                .await
+                .unwrap()
+                .status,
+        );
+        let failing = WarningFailureAdapter(adapter);
+        let error = evaluate_resource(&policy, &failing, &cpu, now())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("table inventory unavailable"));
+        assert_eq!(failing.0.requests.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

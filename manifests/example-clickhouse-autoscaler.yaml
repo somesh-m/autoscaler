@@ -17,7 +17,7 @@ spec:
   reconcileIntervalSeconds: 15
   mode: Apply
   scaleDown:
-    enabled:
+    enabled: false
     stabilizationWindowSeconds: 60
     cooldownSeconds: 60
   scheduledScaling:

@@ -10,8 +10,9 @@ async fn main() -> Result<()> {
         "WATCH_NAMESPACE must not be empty"
     );
 
+    let prometheus = clickhouse_autoscaler::prometheus::Prometheus::from_env()?;
     let client = Client::try_default().await?;
     println!("Watching DatabaseAutoscaler resources in namespace {namespace}");
-    clickhouse_autoscaler::operator::run(client, &namespace).await;
+    clickhouse_autoscaler::operator::run(client, &namespace, prometheus).await;
     Ok(())
 }

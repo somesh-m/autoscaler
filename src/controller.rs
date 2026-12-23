@@ -87,7 +87,7 @@ impl<A: ScalingAdapter, M: MetricsProvider> Controller<A, M> {
                 return Err(error);
             }
         };
-        if observation.operation_in_progress {
+        if observation.operation_in_progress || observation.observation_only_reason.is_some() {
             self.reset_scale_down_samples();
             return Ok(ReconcileOutcome::NoChange);
         }
@@ -151,26 +151,27 @@ impl<A: ScalingAdapter, M: MetricsProvider> Controller<A, M> {
             self.reset_scale_down_samples();
         }
 
-        let outcome = match self
-            .adapter
-            .request_scale(&ScaleRequest {
-                current_units: current,
-                desired_units: desired,
-                min_units: self.policy.min_units,
-                max_units: self.policy.max_units,
-                total_cpu_millis: metrics.total_cpu_millis,
-                resource_version: observation.resource_version,
-                reason,
-            })
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                self.reset_scale_down_samples();
-                return Err(error);
-            }
+        let request = ScaleRequest {
+            current_units: current,
+            desired_units: desired,
+            min_units: self.policy.min_units,
+            max_units: self.policy.max_units,
+            total_cpu_millis: metrics.total_cpu_millis,
+            resource_version: observation.resource_version,
+            reason,
         };
         self.reset_scale_down_samples();
+        for warning in self
+            .adapter
+            .scaling_warnings(&request, &observation.metric_target)
+            .await?
+        {
+            eprintln!(
+                "{}: {} {:?}",
+                warning.code, warning.message, warning.affected_resources
+            );
+        }
+        let outcome = self.adapter.request_scale(&request).await?;
         println!("Scale request result: {outcome:?}");
         Ok(ReconcileOutcome::ScaleRequested {
             current,
@@ -255,12 +256,12 @@ mod tests {
                 configured_units: self.current,
                 observed_units: Some(self.current),
                 healthy_units: Some(self.current),
+                observation_only_reason: None,
                 operation_in_progress: false,
                 resource_version: "123".into(),
                 metric_target: MetricTarget {
                     namespace: "test".into(),
-                    label_selector: "app=test".into(),
-                    pod_names: (0..self.current).map(|id| format!("pod-{id}")).collect(),
+                    pods: Default::default(),
                 },
             })
         }
@@ -315,12 +316,12 @@ mod tests {
                 configured_units: 3,
                 observed_units: Some(3),
                 healthy_units: Some(3),
+                observation_only_reason: None,
                 operation_in_progress: false,
                 resource_version: "123".into(),
                 metric_target: MetricTarget {
                     namespace: "test".into(),
-                    label_selector: "app=test".into(),
-                    pod_names: (0..3).map(|id| format!("pod-{id}")).collect(),
+                    pods: Default::default(),
                 },
             })
         }
@@ -347,12 +348,12 @@ mod tests {
                 configured_units: current,
                 observed_units: Some(current),
                 healthy_units: Some(current),
+                observation_only_reason: None,
                 operation_in_progress: false,
                 resource_version: format!("rv-{current}"),
                 metric_target: MetricTarget {
                     namespace: "test".into(),
-                    label_selector: "app=test".into(),
-                    pod_names: (0..current).map(|id| format!("pod-{id}")).collect(),
+                    pods: Default::default(),
                 },
             })
         }

@@ -3,8 +3,10 @@ use kube::Client;
 
 use crate::{
     adapter::{ActuationMode, ScalingAdapter},
-    adapters::clickhouse::ClickHouseAdapter,
+    adapters::clickhouse::{ClickHouseAdapter, metrics::ClickHouseMetrics},
     crd::{DatabaseAutoscalerSpec, OperationMode, TargetReference},
+    metrics::MetricsProvider,
+    prometheus::Prometheus,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,21 +29,24 @@ pub fn create_adapter(
     client: Client,
     namespace: &str,
     spec: &DatabaseAutoscalerSpec,
-) -> Result<Box<dyn ScalingAdapter>> {
+    prometheus: Prometheus,
+) -> Result<(Box<dyn ScalingAdapter>, Box<dyn MetricsProvider>)> {
     match select_adapter(&spec.target_ref)? {
         AdapterKind::ClickHouse => {
             let mode = match spec.mode {
                 OperationMode::Observe => ActuationMode::DryRun,
                 OperationMode::Apply => ActuationMode::Apply,
             };
-            Ok(Box::new(ClickHouseAdapter::new(
+            let metrics = ClickHouseMetrics::new(prometheus, spec.metrics.cpu.max_age_seconds);
+            let adapter = ClickHouseAdapter::new(
                 client,
                 namespace,
                 &spec.target_ref.name,
-                format!("app={}-clickhouse", spec.target_ref.name),
+                metrics.clone(),
                 mode,
                 spec.scale_down.enabled,
-            )))
+            );
+            Ok((Box::new(adapter), Box::new(metrics)))
         }
     }
 }

@@ -1,3 +1,111 @@
+# Prometheus observations
+
+Run a read-only sample against the current Kubernetes context. This command only
+gets the ClickHouseCluster, lists its Pods and queries Prometheus. It does not
+need a DatabaseAutoscaler resource, change status or submit scaling requests.
+
+```sh
+kubectl config current-context  # expected lab context is kind-clickhouse-lab
+WATCH_NAMESPACE=clickhouse-lab cargo run --locked --quiet --bin observe-clickhouse -- analytics | jq .
+```
+
+Both binaries use `PROMETHEUS_URL`, defaulting to `http://localhost:9090`.
+Set it to the reachable Prometheus base URL in other environments. A controller
+running inside a Pod needs an address reachable from that Pod. The client uses
+a three-second connect timeout and an eight-second overall timeout per request.
+To exercise both HTTP endpoints against the configured Prometheus, run
+
+```sh
+cargo test --locked --lib live_prometheus_query_endpoints -- --ignored
+```
+
+The controller uses the same provider for policies in Observe and Apply.
+Use `spec.mode: Observe` for integration tests. The controller watches every
+policy in `WATCH_NAMESPACE`, including policies already in Apply. The sample
+above is independent of those policies.
+
+## Inspect the table inventory
+
+Use the following read-only command to inspect the latest inventory on all
+ready replicas, including multiple shards.
+
+```sh
+WATCH_NAMESPACE=clickhouse-lab cargo run --locked --quiet --bin observe-clickhouse -- analytics --tables | jq .
+```
+
+The sidecar supplies `ch_sidecar_table_info` through Prometheus. The autoscaler
+no longer sends SQL to ClickHouse. Its Role only needs to list Pods, read
+and patch the target cluster, watch and list policies and patch their status.
+Existing installations should update the Role from `rbac.yaml` to remove
+the old Secret and Service proxy grants.
+
+On a supported single-shard target, scale-up previews check all current replicas.
+The controller checks again before applying a request. Scale-down checks only
+the retiring replica immediately before a permitted request. Routine CPU
+observations and unchanged capacity do not require inventory queries.
+
+For each required Pod the adapter checks the latest successful scrape, the
+`tables` collector health, last success and reported row count. The allowed
+age is the smaller of `spec.metrics.cpu.maxAgeSeconds` and 60 seconds.
+All inventory rows must come from the same scrape as that Pod's health
+metrics. An explicit zero row count with a healthy collector is valid.
+Missing, stale, duplicate or incomplete inventories stop the request.
+
+Only tables with `has_own_data="1"` and an engine whose name does not start
+with `Replicated` trigger warnings. A Distributed table can meet this condition.
+Warnings identify possible local data or queued writes. They do not prove
+that unique data exists or block a request by themselves. Completeness is
+relative to the tables visible to the exporter account. Tables created
+after collection may appear only on the next scrape.
+
+## Reading the JSON
+
+- Each entry in `pods` identifies one replica by namespace, cluster, shard,
+  replica and Pod name. Replica numbers repeat across shards. `shards` and
+  `totals` summarize the physical servers. Configured replicas are per shard.
+  Multiple shards support observation only, even in Apply mode.
+- `resources.server_cpu_millicores` is 1000 times the sum of the native
+  ClickHouse CGroupUserTime and CGroupSystemTime core-ratio gauges. These
+  sample the server cgroup, so sidecar CPU and the old Metrics Server averaging
+  window are excluded. Check the target against observed load before enabling
+  Apply. The policy still uses total millicores and the existing replica bounds.
+  Resident memory is in bytes. Executing queries are concurrent server queries.
+- `initial_workload_60s` reports completed and failed client queries, QPS
+  (completed divided by 60), and read and written bytes. Workload counts are
+  rolling gauges. Only workload-wide initial queries of type ALL contribute.
+  Table, child and operation breakdowns would double-count work. Each group
+  uses its latest common fresh window end, so individual Pod windows can
+  be newer than a shard or cluster total.
+- A failed collector, a missing value or a missing shared window produces
+  `null` for affected workloads. Check `workload_error` and
+  `workload_complete`. A healthy collector may report a real zero.
+  Sidecar workload is diagnostic. Only native CPU drives the scaling formula.
+
+## Source validation
+
+The ClickHouse provider expects the lab labels `namespace`, `pod`, `shard`,
+`replica`, `job`, `instance` (Pod IP and port), and `container`
+(`clickhouse-server` or `exporter`). It checks identities against the current
+ready Pod set and rejects duplicate series. It requests range selectors via
+`/api/v1/query` to retain original scrape timestamps. The timestamps from
+`/api/v1/query_range` are evaluation steps and cannot establish freshness.
+
+A native sample must have a successful scrape and a complete set of gauges
+from that scrape for every expected Pod. Missing, stale, non-finite or
+mismatched native observations prevent scaling. The oldest native scrape
+sets the policy observation time. The age bound is `spec.metrics.cpu.maxAgeSeconds`
+(default 60 seconds in the standalone sample). Workload collection also
+requires a successful workload collector and a fresh 60-second window end.
+The search for aligned workload windows looks back at most 120 seconds.
+
+To distinguish a healthy scrape from a failing collector, compare these in
+the Prometheus query UI.
+
+```promql
+up{namespace="clickhouse-lab",container="exporter"}
+ch_sidecar_collector_up{namespace="clickhouse-lab",collector="workload"}
+```
+
 # Scheduled scaling and upgrades
 
 `spec.scheduledScaling.enabled` defaults to `false`. Set it to `true` with at least
@@ -62,5 +170,5 @@ during the upgrade. Keep the existing resources to preserve their journals.
    ```
 
    Return to Apply only after reviewing recommendations and protecting any
-   data unique to retiring replicas. The checked-in lab example enables Apply
-   and scale-down.
+   data unique to retiring replicas. The checked-in lab example uses Apply.
+   Check the scale-down setting separately before using it.

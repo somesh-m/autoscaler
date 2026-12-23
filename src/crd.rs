@@ -134,7 +134,7 @@ pub struct DatabaseAutoscalerStatus {
     pub observed_replicas: Option<u32>,
     #[schemars(with = "Option<i32>")]
     pub healthy_replicas: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    // Explicit null clears stale recommendations on observation-only targets.
     #[schemars(with = "Option<i32>")]
     pub recommended_replicas: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]

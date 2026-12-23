@@ -1,45 +1,24 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    time::Duration,
-};
+pub mod metrics;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
-use k8s_openapi::api::core::v1::{Pod, Secret};
+use k8s_openapi::api::core::v1::Pod;
 use kube::{
     Api, Client as KubernetesClient,
     api::{ApiResource, DynamicObject, GroupVersionKind, ListParams, Patch, PatchParams},
 };
-use serde::Deserialize;
+use metrics::{ClickHouseMetrics, TableInventory};
 use serde_json::{Value, json};
 
 use crate::adapter::{
-    ActuationMode, MetricTarget, Observation, ScaleRequest, ScaleRequestOutcome, ScalingAdapter,
-    ScalingWarning,
+    ActuationMode, MetricTarget, Observation, PodIdentity, ScaleRequest, ScaleRequestOutcome,
+    ScalingAdapter, ScalingWarning,
 };
-
-const MANAGEMENT_PASSWORD_KEY: &str = "management-password";
-const NON_REPLICATED_TABLES_QUERY: &str = r#"
-SELECT database, name, engine
-FROM system.tables
-WHERE is_temporary = 0
-  AND has_own_data = 1
-  AND database NOT IN ('system', 'information_schema', 'INFORMATION_SCHEMA')
-  AND engine NOT LIKE 'Replicated%'
-ORDER BY database, name
-FORMAT JSONEachRow
-"#;
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-struct NonReplicatedTable {
-    database: String,
-    name: String,
-    engine: String,
-}
 
 pub struct ClickHouseAdapter {
     clusters: Api<DynamicObject>,
-    secrets: Api<Secret>,
+    metrics: ClickHouseMetrics,
     client: KubernetesClient,
     namespace: String,
     cluster_name: String,
@@ -53,21 +32,22 @@ impl ClickHouseAdapter {
         client: KubernetesClient,
         namespace: impl Into<String>,
         cluster_name: impl Into<String>,
-        pod_label_selector: impl Into<String>,
+        metrics: ClickHouseMetrics,
         mode: ActuationMode,
         allow_scale_down: bool,
     ) -> Self {
         let namespace = namespace.into();
+        let cluster_name = cluster_name.into();
         let gvk = GroupVersionKind::gvk("clickhouse.com", "v1alpha1", "ClickHouseCluster");
         let resource = ApiResource::from_gvk_with_plural(&gvk, "clickhouseclusters");
 
         Self {
             clusters: Api::namespaced_with(client.clone(), &namespace, &resource),
-            secrets: Api::namespaced(client.clone(), &namespace),
+            metrics,
             client,
             namespace,
-            cluster_name: cluster_name.into(),
-            pod_label_selector: pod_label_selector.into(),
+            pod_label_selector: format!("app={cluster_name}-clickhouse"),
+            cluster_name,
             mode,
             allow_scale_down,
         }
@@ -182,17 +162,16 @@ impl ClickHouseAdapter {
             })
     }
 
-    fn operator_secret_name(&self) -> String {
-        format!("{}-clickhouse", self.cluster_name)
-    }
-
-    fn observation(
-        cluster: &DynamicObject,
-        pods: &[Pod],
-        namespace: &str,
-        selector: &str,
-    ) -> Result<Observation> {
+    fn observation(cluster: &DynamicObject, pods: &[Pod], namespace: &str) -> Result<Observation> {
         let configured_units = Self::configured_units(cluster)?;
+        let shards = cluster.data["spec"]["shards"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|v| *v > 0)
+            .context("invalid ClickHouse shard count")?;
+        let expected = configured_units
+            .checked_mul(shards)
+            .context("replica count overflow")?;
         let cluster_name = cluster
             .metadata
             .name
@@ -201,7 +180,7 @@ impl ClickHouseAdapter {
         // Count terminating Pods until deletion, even if readyReplicas already matches spec.
         let observed = u32::try_from(pods.len()).context("pod count exceeds u32")?;
         let mut replica_ids = BTreeSet::new();
-        let mut pod_names = BTreeSet::new();
+        let mut targets = BTreeMap::new();
         for pod in pods {
             let labels = pod
                 .metadata
@@ -228,22 +207,44 @@ impl ClickHouseAdapter {
             if pod.metadata.deletion_timestamp.is_none()
                 && ready
                 && labels.get("clickhouse.com/cluster").map(String::as_str) == Some(cluster_name)
-                && labels.get("clickhouse.com/shard-id").map(String::as_str) == Some("0")
+                && let Some(shard) = labels
+                    .get("clickhouse.com/shard-id")
+                    .and_then(|v| v.parse::<u32>().ok())
+                && shard < shards
                 && let Some(id) = replica
                 && id < configured_units
-                && replica_ids.insert(id)
+                && replica_ids.insert((shard, id))
             {
-                pod_names.insert(name.clone());
+                let status = pod.status.as_ref().context("missing pod status")?;
+                let ip = status
+                    .pod_ip
+                    .clone()
+                    .with_context(|| format!("missing IP for {name}"))?;
+                let started_at = status
+                    .start_time
+                    .as_ref()
+                    .with_context(|| format!("missing start time for {name}"))?
+                    .0
+                    .as_second();
+                targets.insert(
+                    name.clone(),
+                    PodIdentity {
+                        ip,
+                        started_at,
+                        labels: labels.clone(),
+                    },
+                );
             }
         }
-        let ready = u32::try_from(pod_names.len()).context("ready pod count exceeds u32")?;
-        let operation_in_progress = observed != configured_units
-            || ready != configured_units
-            || Self::validate_operator_status(cluster, configured_units).is_err();
+        let ready = u32::try_from(targets.len()).context("ready pod count exceeds u32")?;
+        let operation_in_progress = observed != expected
+            || ready != expected
+            || Self::validate_operator_status(cluster, expected).is_err();
         Ok(Observation {
             configured_units,
             observed_units: Some(observed),
             healthy_units: Self::current_condition(cluster, "Healthy").then_some(ready),
+            observation_only_reason: (shards != 1).then(|| format!("observing {shards} ClickHouse shards; replica scaling requires exactly one shard")),
             operation_in_progress,
             resource_version: cluster
                 .metadata
@@ -252,110 +253,62 @@ impl ClickHouseAdapter {
                 .context("ClickHouseCluster metadata.resourceVersion is missing")?,
             metric_target: MetricTarget {
                 namespace: namespace.to_owned(),
-                label_selector: selector.to_owned(),
-                pod_names,
+                pods: targets,
             },
         })
     }
+}
 
-    fn replica_management_proxy_path(&self, replica: u32) -> String {
-        replica_management_proxy_path(&self.namespace, &self.cluster_name, replica)
-    }
-
-    async fn management_password(&self) -> Result<String> {
-        let secret_name = self.operator_secret_name();
-        let secret = self.secrets.get(&secret_name).await.with_context(|| {
-            format!(
-                "failed to read ClickHouse operator Secret {}/{} for table inspection",
-                self.namespace, secret_name
-            )
-        })?;
-        let owned_by_cluster = secret
-            .metadata
-            .owner_references
-            .as_deref()
-            .is_some_and(|owners| {
-                owners.iter().any(|owner| {
-                    owner.api_version == "clickhouse.com/v1alpha1"
-                        && owner.kind == "ClickHouseCluster"
-                        && owner.name == self.cluster_name
-                })
-            });
+fn inventory_target(request: &ScaleRequest, target: &MetricTarget) -> Result<MetricTarget> {
+    let mut selected = MetricTarget {
+        namespace: target.namespace.clone(),
+        pods: BTreeMap::new(),
+    };
+    let mut replicas = BTreeSet::new();
+    let down = request.desired_units < request.current_units;
+    for (name, identity) in &target.pods {
+        let replica = identity
+            .labels
+            .get("clickhouse.com/replica-id")
+            .context("missing replica id")?
+            .parse::<u32>()?;
         ensure!(
-            owned_by_cluster,
-            "Secret {}/{} is not owned by ClickHouseCluster {}",
-            self.namespace,
-            secret_name,
-            self.cluster_name
+            identity
+                .labels
+                .get("clickhouse.com/shard-id")
+                .map(String::as_str)
+                == Some("0")
+                && replica < request.current_units
+                && replicas.insert(replica),
+            "invalid scaling topology for {name}"
         );
-        let password = secret
-            .data
-            .as_ref()
-            .and_then(|data| data.get(MANAGEMENT_PASSWORD_KEY))
-            .context("ClickHouse operator Secret is missing management-password")?;
-        String::from_utf8(password.0.clone())
-            .context("ClickHouse operator management-password is not valid UTF-8")
-    }
-
-    async fn non_replicated_tables_on_replica(
-        &self,
-        replica: u32,
-        password: &str,
-    ) -> Result<Vec<NonReplicatedTable>> {
-        let request = http::Request::post(self.replica_management_proxy_path(replica))
-            .header("content-type", "text/plain")
-            .header("x-clickhouse-user", "operator")
-            .header("x-clickhouse-key", password)
-            .body(NON_REPLICATED_TABLES_QUERY.as_bytes().to_vec())
-            .context("failed to build ClickHouse table inspection request")?;
-        let body = tokio::time::timeout(
-            Duration::from_secs(10),
-            self.client.request_text(request),
-        )
-        .await
-        .with_context(|| format!("timed out inspecting ClickHouse replica 0-{replica}"))?
-        .with_context(|| {
-            format!(
-                "failed to inspect ClickHouse replica 0-{replica} through the Kubernetes Service proxy"
-            )
-        })?;
-        parse_non_replicated_tables(&body)
-            .with_context(|| format!("invalid table inspection response from replica 0-{replica}"))
-    }
-
-    async fn table_risk_warnings(&self, request: &ScaleRequest) -> Result<Vec<ScalingWarning>> {
-        if request.desired_units == request.current_units {
-            return Ok(Vec::new());
+        if !down || replica >= request.desired_units {
+            selected.pods.insert(name.clone(), identity.clone());
         }
-        let replicas: Vec<u32> = if request.desired_units < request.current_units {
-            vec![request.desired_units]
-        } else {
-            (0..request.current_units).collect()
-        };
-        let password = self.management_password().await?;
-        let mut affected: BTreeMap<String, Vec<u32>> = BTreeMap::new();
-        for replica in replicas {
-            for table in self
-                .non_replicated_tables_on_replica(replica, &password)
-                .await?
-            {
-                affected
-                    .entry(format!(
-                        "{}.{} [{}]",
-                        table.database, table.name, table.engine
-                    ))
-                    .or_default()
-                    .push(replica);
-            }
-        }
-        Ok(build_table_warnings(request, affected))
     }
+    ensure!(
+        replicas.len() == request.current_units as usize,
+        "incomplete set of ClickHouse replicas"
+    );
+    Ok(selected)
 }
 
 fn build_table_warnings(
     request: &ScaleRequest,
-    affected: BTreeMap<String, Vec<u32>>,
+    inventory: &BTreeMap<String, TableInventory>,
 ) -> Vec<ScalingWarning> {
+    let mut affected = BTreeMap::<String, BTreeSet<(u32, u32)>>::new();
+    for replica in inventory.values() {
+        for table in &replica.tables {
+            if table.has_own_data && !table.engine.starts_with("Replicated") {
+                let key = format!("{}.{} [{}]", table.database, table.table, table.engine);
+                affected
+                    .entry(key)
+                    .or_default()
+                    .insert((replica.shard, replica.replica));
+            }
+        }
+    }
     if affected.is_empty() {
         return Vec::new();
     }
@@ -364,7 +317,7 @@ fn build_table_warnings(
         .map(|(table, replicas)| {
             let replicas = replicas
                 .into_iter()
-                .map(|replica| format!("0-{replica}"))
+                .map(|(shard, replica)| format!("{shard}-{replica}"))
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("{table} on replica(s) {replicas}")
@@ -374,12 +327,12 @@ fn build_table_warnings(
     let (code, message) = if request.desired_units > request.current_units {
         (
             "NonReplicatedTablesNotCopiedOnScaleUp",
-            "ClickHouse will create the new replica, but data in these non-replicated tables is not automatically copied to it",
+            "Local data in these non-replicated tables is not automatically copied to new replicas",
         )
     } else {
         (
             "NonReplicatedTableDataLossOnScaleDown",
-            "ClickHouse will remove the retiring replica without copying these non-replicated tables; data held only there will be lost from the active cluster",
+            "Removing this replica can make local data or queued writes unavailable if they exist only on this replica",
         )
     };
     vec![ScalingWarning {
@@ -387,19 +340,6 @@ fn build_table_warnings(
         message: message.into(),
         affected_resources,
     }]
-}
-
-fn parse_non_replicated_tables(body: &str) -> Result<Vec<NonReplicatedTable>> {
-    body.lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| serde_json::from_str(line).map_err(anyhow::Error::from))
-        .collect()
-}
-
-fn replica_management_proxy_path(namespace: &str, cluster_name: &str, replica: u32) -> String {
-    format!(
-        "/api/v1/namespaces/{namespace}/services/http:{cluster_name}-clickhouse-internal-0-{replica}:management-http/proxy/"
-    )
 }
 
 #[async_trait]
@@ -419,7 +359,6 @@ impl ScalingAdapter for ClickHouseAdapter {
                     self.namespace, self.cluster_name
                 )
             })?;
-        Self::validate_single_shard(&cluster)?;
         let pods = Api::<Pod>::namespaced(self.client.clone(), &self.namespace)
             .list(&ListParams::default().labels(&self.pod_label_selector))
             .await
@@ -429,16 +368,31 @@ impl ScalingAdapter for ClickHouseAdapter {
                     self.namespace, self.cluster_name
                 )
             })?;
-        Self::observation(
-            &cluster,
-            &pods.items,
-            &self.namespace,
-            &self.pod_label_selector,
-        )
+        Self::observation(&cluster, &pods.items, &self.namespace)
     }
 
-    async fn scaling_warnings(&self, request: &ScaleRequest) -> Result<Vec<ScalingWarning>> {
-        self.table_risk_warnings(request).await
+    async fn scaling_warnings(
+        &self,
+        request: &ScaleRequest,
+        target: &MetricTarget,
+    ) -> Result<Vec<ScalingWarning>> {
+        if request.current_units == request.desired_units
+            || (request.desired_units < request.current_units
+                && (!self.allow_scale_down || self.mode == ActuationMode::DryRun))
+        {
+            return Ok(Vec::new());
+        }
+        let same_cluster = target
+            .pods
+            .values()
+            .all(|pod| pod.labels.get("clickhouse.com/cluster") == Some(&self.cluster_name));
+        ensure!(
+            target.namespace == self.namespace && same_cluster,
+            "incorrect ClickHouse inventory target"
+        );
+        let selected = inventory_target(request, target)?;
+        let inventory = self.metrics.table_inventory(&selected).await?;
+        Ok(build_table_warnings(request, &inventory))
     }
 
     async fn request_scale(&self, request: &ScaleRequest) -> Result<ScaleRequestOutcome> {
@@ -607,7 +561,7 @@ mod tests {
                     "clickhouse.com/replica-id": id.to_string()
                 }
             },
-            "status": {"conditions": [{"type": "Ready", "status": "True"}]}
+            "status": {"podIP": "10.0.0.1", "startTime":"2026-12-22T07:00:00Z", "conditions": [{"type": "Ready", "status": "True"}]}
         }))
         .unwrap()
     }
@@ -615,10 +569,7 @@ mod tests {
     #[test]
     fn waits_for_retiring_pod_deletion_even_when_operator_reports_ready() {
         let cluster = healthy_cluster(2);
-        let observe = |pods: &[Pod]| {
-            ClickHouseAdapter::observation(&cluster, pods, "lab", "app=analytics-clickhouse")
-                .unwrap()
-        };
+        let observe = |pods: &[Pod]| ClickHouseAdapter::observation(&cluster, pods, "lab").unwrap();
         let mut retiring = pod(2);
         retiring.metadata.deletion_timestamp =
             Some(serde_json::from_str(r#""2026-12-22T08:00:00Z""#).unwrap());
@@ -630,20 +581,52 @@ mod tests {
         assert!(!stable.operation_in_progress);
         assert_eq!(stable.observed_units, Some(2));
         assert_eq!(
-            stable.metric_target.pod_names,
-            [
-                "analytics-clickhouse-0-0-0".into(),
-                "analytics-clickhouse-0-1-0".into()
-            ]
-            .into()
+            stable
+                .metric_target
+                .pods
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["analytics-clickhouse-0-0-0", "analytics-clickhouse-0-1-0"]
         );
+    }
+
+    #[test]
+    fn discovers_distinct_replicas_across_shards_for_observation_only() {
+        let mut cluster = healthy_cluster(2);
+        cluster.data["spec"]["shards"] = json!(2);
+        cluster.data["status"]["readyReplicas"] = json!(4);
+        let mut pods = vec![pod(0), pod(1), pod(0), pod(1)];
+        for (id, p) in pods[2..].iter_mut().enumerate() {
+            p.metadata.name = Some(format!("analytics-clickhouse-1-{id}-0"));
+            p.metadata
+                .labels
+                .as_mut()
+                .unwrap()
+                .insert("clickhouse.com/shard-id".into(), "1".into());
+        }
+        let observe = |pods: &[Pod]| ClickHouseAdapter::observation(&cluster, pods, "lab").unwrap();
+        let stable = observe(&pods);
+        assert!(stable.observation_only_reason.is_some());
+        assert!(!stable.operation_in_progress);
+        assert_eq!(stable.configured_units, 2);
+        assert_eq!(stable.healthy_units, Some(4));
+        assert_eq!(stable.metric_target.pods.len(), 4);
+        assert!(observe(&pods[..3]).operation_in_progress);
+        pods[3]
+            .metadata
+            .labels
+            .as_mut()
+            .unwrap()
+            .insert("clickhouse.com/replica-id".into(), "0".into());
+        assert!(observe(&pods).operation_in_progress);
     }
 
     #[test]
     fn requires_ready_pods_for_every_expected_replica() {
         let cluster = healthy_cluster(2);
         let pending = |pods: &[Pod]| {
-            ClickHouseAdapter::observation(&cluster, pods, "lab", "app=test")
+            ClickHouseAdapter::observation(&cluster, pods, "lab")
                 .unwrap()
                 .operation_in_progress
         };
@@ -669,7 +652,7 @@ mod tests {
                 .unwrap();
             condition["status"] = json!("False");
             let pending = |cluster: &DynamicObject| {
-                ClickHouseAdapter::observation(cluster, &[pod(0), pod(1)], "lab", "app=test")
+                ClickHouseAdapter::observation(cluster, &[pod(0), pod(1)], "lab")
                     .unwrap()
                     .operation_in_progress
             };
@@ -714,86 +697,59 @@ mod tests {
     }
 
     #[test]
-    fn parses_non_replicated_table_inventory() {
-        let tables = parse_non_replicated_tables(
-            r#"{"database":"default","name":"orders","engine":"MergeTree"}
-{"database":"analytics","name":"cache","engine":"Memory"}
-"#,
-        )
-        .unwrap();
-        assert_eq!(
-            tables,
-            vec![
-                NonReplicatedTable {
+    fn inventory_uses_all_live_replicas_for_growth_and_only_retiring_for_removal() {
+        let target =
+            ClickHouseAdapter::observation(&healthy_cluster(3), &[pod(0), pod(1), pod(2)], "lab")
+                .unwrap()
+                .metric_target;
+        let all = inventory_target(&request(3, 4, 6), &target).unwrap();
+        assert_eq!(all.pods.len(), 3);
+        let retiring = inventory_target(&request(3, 2, 6), &target).unwrap();
+        assert_eq!(retiring.pods.len(), 1);
+        assert!(retiring.pods.contains_key("analytics-clickhouse-0-2-0"));
+        assert!(inventory_target(&request(4, 3, 6), &target).is_err());
+    }
+
+    #[test]
+    fn warnings_preserve_engine_filter_and_replica_locations() {
+        let inventory = (0..2)
+            .map(|replica| {
+                let tables = [
+                    ("MergeTree", true),
+                    ("ReplicatedMergeTree", true),
+                    ("View", false),
+                    ("Distributed", true),
+                ]
+                .into_iter()
+                .map(|(engine, has_own_data)| metrics::Table {
                     database: "default".into(),
-                    name: "orders".into(),
-                    engine: "MergeTree".into(),
-                },
-                NonReplicatedTable {
-                    database: "analytics".into(),
-                    name: "cache".into(),
-                    engine: "Memory".into(),
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn table_query_excludes_system_replication_and_metadata_only_tables() {
-        assert!(NON_REPLICATED_TABLES_QUERY.contains("has_own_data = 1"));
-        assert!(NON_REPLICATED_TABLES_QUERY.contains("engine NOT LIKE 'Replicated%'"));
-        assert!(NON_REPLICATED_TABLES_QUERY.contains("database NOT IN"));
-    }
-
-    #[test]
-    fn management_query_uses_the_kubernetes_service_proxy() {
-        assert_eq!(
-            replica_management_proxy_path("clickhouse-lab", "analytics", 3),
-            "/api/v1/namespaces/clickhouse-lab/services/http:analytics-clickhouse-internal-0-3:management-http/proxy/"
-        );
-    }
-
-    #[test]
-    fn warning_explains_scale_up_and_scale_down_risks() {
-        let affected = BTreeMap::from([("default.orders [MergeTree]".into(), vec![0, 1])]);
-        let up = build_table_warnings(&request(2, 3, 6), affected.clone());
+                    table: engine.to_lowercase(),
+                    engine: engine.into(),
+                    has_own_data,
+                })
+                .collect();
+                (
+                    format!("pod-{replica}"),
+                    TableInventory {
+                        shard: 0,
+                        replica,
+                        last_success_seconds: 123.,
+                        tables,
+                    },
+                )
+            })
+            .collect();
+        let up = build_table_warnings(&request(2, 3, 6), &inventory);
         assert_eq!(up[0].code, "NonReplicatedTablesNotCopiedOnScaleUp");
         assert_eq!(
             up[0].affected_resources,
-            vec!["default.orders [MergeTree] on replica(s) 0-0, 0-1"]
+            vec![
+                "default.distributed [Distributed] on replica(s) 0-0, 0-1",
+                "default.mergetree [MergeTree] on replica(s) 0-0, 0-1"
+            ]
         );
-
-        let down = build_table_warnings(&request(2, 1, 6), affected);
+        let down = build_table_warnings(&request(2, 1, 6), &inventory);
         assert_eq!(down[0].code, "NonReplicatedTableDataLossOnScaleDown");
-        assert!(down[0].message.contains("will be lost"));
-    }
-
-    #[tokio::test]
-    #[ignore = "requires a live Kubernetes context and ClickHouse operator cluster"]
-    async fn live_service_proxy_reads_non_replicated_tables() {
-        let namespace =
-            std::env::var("CLICKHOUSE_TEST_NAMESPACE").unwrap_or_else(|_| "clickhouse-lab".into());
-        let cluster =
-            std::env::var("CLICKHOUSE_TEST_CLUSTER").unwrap_or_else(|_| "analytics".into());
-        let client = KubernetesClient::try_default().await.unwrap();
-        let adapter = ClickHouseAdapter::new(
-            client,
-            namespace,
-            &cluster,
-            format!("app={cluster}-clickhouse"),
-            ActuationMode::DryRun,
-            false,
-        );
-        let password = adapter.management_password().await.unwrap();
-        let tables = adapter
-            .non_replicated_tables_on_replica(0, &password)
-            .await
-            .unwrap();
-
-        assert!(
-            tables
-                .iter()
-                .all(|table| !table.engine.starts_with("Replicated"))
-        );
+        assert!(build_table_warnings(&request(2, 3, 6), &BTreeMap::new()).is_empty());
     }
 }
