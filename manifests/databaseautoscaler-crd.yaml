@@ -25,6 +25,20 @@ spec:
                 type: integer
               metrics:
                 properties:
+                  concurrency:
+                    default:
+                      enabled: false
+                      targetQueriesPerReplica: 10
+                    properties:
+                      enabled:
+                        default: false
+                        type: boolean
+                      targetQueriesPerReplica:
+                        default: 10
+                        format: int32
+                        minimum: 1.0
+                        type: integer
+                    type: object
                   cpu:
                     properties:
                       maxAgeSeconds:
@@ -33,12 +47,128 @@ spec:
                         maximum: 3600.0
                         minimum: 5.0
                         type: integer
+                      maxSkewRatio:
+                        default: 2.0
+                        format: double
+                        minimum: 1.0
+                        type: number
+                      scaleDownThresholdPercent:
+                        default: 100
+                        format: int32
+                        maximum: 100.0
+                        minimum: 1.0
+                        type: integer
+                      scaleUpThresholdPercent:
+                        default: 100
+                        format: int32
+                        minimum: 100.0
+                        type: integer
                       targetMillicores:
                         format: double
                         minimum: 1e-6
                         type: number
                     required:
                     - targetMillicores
+                    type: object
+                  latency:
+                    default:
+                      enabled: true
+                      percentile: 95
+                      thresholdMilliseconds: 500
+                    properties:
+                      enabled:
+                        default: true
+                        type: boolean
+                      percentile:
+                        default: 95
+                        format: int32
+                        maximum: 99.0
+                        minimum: 1.0
+                        type: integer
+                      thresholdMilliseconds:
+                        default: 500
+                        format: int32
+                        minimum: 1.0
+                        type: integer
+                    type: object
+                  memory:
+                    default:
+                      enabled: false
+                      targetUtilizationPercent: 80
+                    properties:
+                      enabled:
+                        default: false
+                        type: boolean
+                      targetUtilizationPercent:
+                        default: 80
+                        format: int32
+                        maximum: 100.0
+                        minimum: 1.0
+                        type: integer
+                    type: object
+                  replication:
+                    default:
+                      maxAgeSeconds: 60
+                      maxDelaySeconds: 10
+                      maxInsertsInQueue: 50
+                      maxQueueSize: 100
+                    properties:
+                      maxAgeSeconds:
+                        default: 60
+                        format: int32
+                        maximum: 3600.0
+                        minimum: 5.0
+                        type: integer
+                      maxDelaySeconds:
+                        default: 10
+                        format: int32
+                        minimum: 0.0
+                        type: integer
+                      maxInsertsInQueue:
+                        default: 50
+                        format: int32
+                        minimum: 0.0
+                        type: integer
+                      maxQueueSize:
+                        default: 100
+                        format: int32
+                        minimum: 0.0
+                        type: integer
+                    type: object
+                  tableInventory:
+                    default:
+                      maxAgeSeconds: 60
+                    properties:
+                      maxAgeSeconds:
+                        default: 60
+                        format: int32
+                        maximum: 3600.0
+                        minimum: 5.0
+                        type: integer
+                    type: object
+                  workload:
+                    default:
+                      maxAgeSeconds: 60
+                      minCpuCoveragePercent: 80
+                      minQuerySamples: 100
+                    properties:
+                      maxAgeSeconds:
+                        default: 60
+                        format: int32
+                        maximum: 3600.0
+                        minimum: 5.0
+                        type: integer
+                      minCpuCoveragePercent:
+                        default: 80
+                        format: int32
+                        maximum: 100.0
+                        minimum: 1.0
+                        type: integer
+                      minQuerySamples:
+                        default: 100
+                        format: int32
+                        minimum: 1.0
+                        type: integer
                     type: object
                 required:
                 - cpu
@@ -59,6 +189,18 @@ spec:
                 maximum: 3600.0
                 minimum: 5.0
                 type: integer
+              replicaScaling:
+                description: Multi-shard writes require both Apply and an explicit symmetric strategy.
+                nullable: true
+                properties:
+                  strategy:
+                    enum:
+                    - Symmetric
+                    - Asymmetric
+                    type: string
+                required:
+                - strategy
+                type: object
               scaleDown:
                 default:
                   cooldownSeconds: 300
@@ -79,6 +221,30 @@ spec:
                     format: int32
                     maximum: 86400.0
                     minimum: 30.0
+                    type: integer
+                type: object
+              scaleUp:
+                default:
+                  cooldownSeconds: 0
+                  maxStep: null
+                  stabilizationWindowSeconds: 0
+                properties:
+                  cooldownSeconds:
+                    default: 0
+                    format: int32
+                    maximum: 86400.0
+                    minimum: 0.0
+                    type: integer
+                  maxStep:
+                    format: int32
+                    minimum: 1.0
+                    nullable: true
+                    type: integer
+                  stabilizationWindowSeconds:
+                    default: 0
+                    format: int32
+                    maximum: 86400.0
+                    minimum: 0.0
                     type: integer
                 type: object
               scheduledScaling:
@@ -127,6 +293,42 @@ spec:
                 - apiVersion
                 - kind
                 - name
+                type: object
+              workloadAnalysis:
+                default:
+                  dominantWorkloadThresholdPercent: 70
+                  enabled: false
+                  minAttributionCoveragePercent: 80
+                  mode: Advisory
+                  topTables: 5
+                properties:
+                  dominantWorkloadThresholdPercent:
+                    default: 70
+                    format: int32
+                    maximum: 100.0
+                    minimum: 1.0
+                    type: integer
+                  enabled:
+                    default: false
+                    type: boolean
+                  minAttributionCoveragePercent:
+                    default: 80
+                    format: int32
+                    maximum: 100.0
+                    minimum: 1.0
+                    type: integer
+                  mode:
+                    default: Advisory
+                    enum:
+                    - Advisory
+                    - Enforce
+                    type: string
+                  topTables:
+                    default: 5
+                    format: int32
+                    maximum: 20.0
+                    minimum: 1.0
+                    type: integer
                 type: object
             required:
             - maxReplicas
@@ -197,6 +399,24 @@ spec:
                     acceptedResourceVersion:
                       nullable: true
                       type: string
+                    changes:
+                      default: []
+                      items:
+                        properties:
+                          desiredReplicas:
+                            format: int32
+                            type: integer
+                          fromReplicas:
+                            format: int32
+                            type: integer
+                          shardId:
+                            type: string
+                        required:
+                        - desiredReplicas
+                        - fromReplicas
+                        - shardId
+                        type: object
+                      type: array
                     createdAt:
                       type: string
                     desiredReplicas:
@@ -224,7 +444,20 @@ spec:
                       - Failed
                       - Cancelled
                       type: string
+                    policyGeneration:
+                      format: int64
+                      nullable: true
+                      type: integer
                     reason:
+                      type: string
+                    strategy:
+                      default: Symmetric
+                      enum:
+                      - Symmetric
+                      - Asymmetric
+                      type: string
+                    targetUid:
+                      nullable: true
                       type: string
                     updatedAt:
                       type: string
@@ -257,6 +490,161 @@ spec:
                 type: array
               recommendedReplicas:
                 format: int32
+                nullable: true
+                type: integer
+              scalingStrategy:
+                enum:
+                - Symmetric
+                - Asymmetric
+                - null
+                nullable: true
+                type: string
+              shards:
+                default: []
+                items:
+                  properties:
+                    configuredReplicas:
+                      format: int32
+                      type: integer
+                    cpuSkewRatio:
+                      format: double
+                      type: number
+                    decision:
+                      type: string
+                    demandSince:
+                      nullable: true
+                      type: string
+                    diagnostics:
+                      items:
+                        type: string
+                      type: array
+                    healthyReplicas:
+                      format: int32
+                      type: integer
+                    id:
+                      type: string
+                    observedAt:
+                      type: string
+                    observedCpuMillicores:
+                      format: double
+                      type: number
+                    observedReplicas:
+                      format: int32
+                      type: integer
+                    plannedReplicas:
+                      format: int32
+                      type: integer
+                    reason:
+                      type: string
+                    recommendedReplicas:
+                      format: int32
+                      type: integer
+                    replicationIssue:
+                      nullable: true
+                      type: string
+                    workloadAnalysis:
+                      nullable: true
+                      properties:
+                        eligibility:
+                          enum:
+                          - Eligible
+                          - Ineligible
+                          - Unknown
+                          type: string
+                        reason:
+                          type: string
+                        topTables:
+                          items:
+                            properties:
+                              cpuCoveragePercent:
+                                format: double
+                                type: number
+                              cpuSeconds:
+                                format: double
+                                type: number
+                              cpuSharePercent:
+                                format: double
+                                nullable: true
+                                type: number
+                              eligibility:
+                                enum:
+                                - Eligible
+                                - Ineligible
+                                - Unknown
+                                type: string
+                              engine:
+                                nullable: true
+                                type: string
+                              latencyHigh:
+                                nullable: true
+                                type: boolean
+                              latencyMs:
+                                format: double
+                                nullable: true
+                                type: number
+                              origin:
+                                type: string
+                              queryType:
+                                type: string
+                              reason:
+                                type: string
+                              samples:
+                                format: double
+                                type: number
+                              table:
+                                type: string
+                            required:
+                            - cpuCoveragePercent
+                            - cpuSeconds
+                            - eligibility
+                            - origin
+                            - queryType
+                            - reason
+                            - samples
+                            - table
+                            type: object
+                          type: array
+                        windowEndSeconds:
+                          format: int64
+                          nullable: true
+                          type: integer
+                      required:
+                      - eligibility
+                      - reason
+                      - topTables
+                      type: object
+                  required:
+                  - configuredReplicas
+                  - cpuSkewRatio
+                  - decision
+                  - diagnostics
+                  - healthyReplicas
+                  - id
+                  - observedAt
+                  - observedCpuMillicores
+                  - observedReplicas
+                  - plannedReplicas
+                  - reason
+                  - recommendedReplicas
+                  type: object
+                type: array
+              targetUid:
+                nullable: true
+                type: string
+              totalConfiguredReplicas:
+                format: int64
+                nullable: true
+                type: integer
+              totalHealthyReplicas:
+                format: int64
+                nullable: true
+                type: integer
+              totalPlannedReplicas:
+                format: int64
+                nullable: true
+                type: integer
+              totalRecommendedReplicas:
+                format: int64
                 nullable: true
                 type: integer
               warnings:

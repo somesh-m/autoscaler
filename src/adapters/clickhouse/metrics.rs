@@ -1,4 +1,5 @@
 //! Prometheus interpretation is local to ClickHouse. Only server CPU feeds policy.
+mod evidence;
 mod inventory;
 pub use inventory::{Table, TableInventory};
 
@@ -23,6 +24,8 @@ use crate::{
 const USER: &str = "ClickHouseAsyncMetrics_CGroupUserTime";
 const SYSTEM: &str = "ClickHouseAsyncMetrics_CGroupSystemTime";
 const MEMORY: &str = "ClickHouseAsyncMetrics_MemoryResident";
+const MEMORY_LIMIT: &str = "ClickHouseAsyncMetrics_CGroupMemoryTotal";
+const MEMORY_USED: &str = "ClickHouseAsyncMetrics_CGroupMemoryUsed";
 const ACTIVE: &str = "ClickHouseMetrics_Query";
 const COLLECTOR: &str = "ch_sidecar_collector_up";
 const SUCCESS: &str = "ch_sidecar_collector_last_success_timestamp_seconds";
@@ -32,7 +35,15 @@ const COMPLETED: &str = "ch_sidecar_completed_queries_window";
 const FAILED: &str = "ch_sidecar_failed_queries_window";
 const READ: &str = "ch_sidecar_read_bytes_window";
 const WRITTEN: &str = "ch_sidecar_written_bytes_window";
-const NATIVE: &[&str] = &["up", USER, SYSTEM, MEMORY, ACTIVE];
+const NATIVE: &[&str] = &[
+    "up",
+    USER,
+    SYSTEM,
+    MEMORY,
+    ACTIVE,
+    MEMORY_LIMIT,
+    MEMORY_USED,
+];
 const SIDECAR: &[&str] = &[
     "up", COLLECTOR, SUCCESS, END, WIDTH, COMPLETED, FAILED, READ, WRITTEN,
 ];
@@ -41,12 +52,15 @@ const SIDECAR: &[&str] = &[
 pub struct ClickHouseMetrics {
     prometheus: Prometheus,
     max_age: u32,
+    inventory_age: u32,
+    config: Option<crate::crd::DatabaseAutoscalerSpec>,
 }
 
 #[derive(Debug, Serialize)]
 struct Resources {
     server_cpu_millicores: f64,
     resident_bytes: f64,
+    memory_percent: Option<f64>,
     executing_queries: f64,
 }
 
@@ -80,6 +94,7 @@ impl Snapshot {
     fn totals(rows: &[&Replica]) -> serde_json::Value {
         let resources = Resources {
             server_cpu_millicores: rows.iter().map(|r| r.resources.server_cpu_millicores).sum(),
+            memory_percent: None,
             resident_bytes: rows.iter().map(|r| r.resources.resident_bytes).sum(),
             executing_queries: rows.iter().map(|r| r.resources.executing_queries).sum(),
         };
@@ -335,7 +350,23 @@ impl ClickHouseMetrics {
         Self {
             prometheus,
             max_age,
+            inventory_age: max_age.min(60),
+            config: None,
         }
+    }
+
+    pub fn for_spec(prometheus: Prometheus, spec: &crate::crd::DatabaseAutoscalerSpec) -> Self {
+        Self {
+            prometheus,
+            max_age: spec.metrics.cpu.max_age_seconds,
+            inventory_age: spec.metrics.table_inventory.max_age_seconds,
+            config: Some(spec.clone()),
+        }
+    }
+    fn workload_age(&self) -> u32 {
+        self.config
+            .as_ref()
+            .map_or(self.max_age, |s| s.metrics.workload.max_age_seconds)
     }
 
     async fn snapshot(&self, target: &MetricTarget) -> Result<Snapshot> {
@@ -347,7 +378,7 @@ impl ClickHouseMetrics {
             target,
             "exporter",
             SIDECAR,
-            self.max_age.min(120),
+            self.workload_age(),
             r#",collector=~"workload|",scope=~"workload|",query_origin=~"initial|",query_type=~"ALL|",table="""#,
         )?;
         let (native, exporter) = tokio::join!(
@@ -362,7 +393,14 @@ impl ClickHouseMetrics {
         )?;
         let exporter = exporter.and_then(|s| index(target, "exporter", SIDECAR, s));
         let now = Utc::now().timestamp_millis() as f64 / 1000.0;
-        assemble(target, native, exporter, now, self.max_age)
+        assemble(
+            target,
+            native,
+            exporter,
+            now,
+            self.max_age,
+            self.workload_age(),
+        )
     }
 }
 
@@ -372,6 +410,7 @@ fn assemble(
     exporter: Result<Targets>,
     now: f64,
     age: u32,
+    workload_age: u32,
 ) -> Result<Snapshot> {
     let mut replicas = Vec::new();
     let mut cluster = None;
@@ -398,13 +437,17 @@ fn assemble(
         let resources = Resources {
             server_cpu_millicores: cpu,
             resident_bytes: get(MEMORY)?,
+            memory_percent: get(MEMORY_LIMIT)
+                .ok()
+                .filter(|v| *v > 0.)
+                .and_then(|limit| get(MEMORY_USED).ok().map(|used| used / limit * 100.)),
             executing_queries: get(ACTIVE)?,
         };
         let windows = exporter
             .as_ref()
             .map_err(|err| anyhow::anyhow!("{err:#}"))
             .and_then(|targets| targets.get(pod).context("missing sidecar metrics"))
-            .and_then(|rows| workload(rows, identity, now, age));
+            .and_then(|rows| workload(rows, identity, now, workload_age));
         replicas.push(Replica {
             pod: pod.clone(),
             shard: label("clickhouse.com/shard-id")?.parse()?,
@@ -433,9 +476,32 @@ impl MetricsProvider for ClickHouseMetrics {
             .context("missing native timestamps")?;
         let observed_at = DateTime::<Utc>::from_timestamp_millis((oldest * 1000.0).round() as i64)
             .context("invalid scrape timestamp")?;
-        writeln!(io::stdout().lock(), "{}", snapshot.report())
-            .context("writing ClickHouse observations")?;
+        let replicas = snapshot
+            .replicas
+            .iter()
+            .map(|r| {
+                Ok(crate::metrics::ReplicaMetrics {
+                    pod: r.pod.clone(),
+                    shard: r.shard.to_string(),
+                    replica: r.replica.to_string(),
+                    cpu_millis: r.resources.server_cpu_millicores,
+                    memory_bytes: r.resources.resident_bytes,
+                    memory_percent: r.resources.memory_percent,
+                    executing_queries: r.resources.executing_queries,
+                    observed_at: DateTime::from_timestamp_millis((r.scrape * 1000.).round() as i64)
+                        .context("invalid timestamp")?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let (analysis, replication_issues) = self.evidence(target, &snapshot).await;
+        if self.config.is_none() {
+            writeln!(io::stdout().lock(), "{}", snapshot.report())
+                .context("writing ClickHouse observations")?;
+        }
         Ok(WorkloadMetrics {
+            replicas,
+            analysis,
+            replication_issues,
             sampled_units: u32::try_from(snapshot.replicas.len())?,
             total_cpu_millis: snapshot
                 .replicas

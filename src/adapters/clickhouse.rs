@@ -80,16 +80,13 @@ impl ClickHouseAdapter {
         Ok(())
     }
 
-    fn validate_single_shard(cluster: &DynamicObject) -> Result<()> {
-        ensure!(
-            cluster.data["spec"]["shards"].as_u64() == Some(1),
-            "autoscaling currently supports exactly one ClickHouse shard"
-        );
-        Ok(())
-    }
-
     fn validate_scale_down_cluster(cluster: &DynamicObject, request: &ScaleRequest) -> Result<()> {
-        Self::validate_single_shard(cluster)?;
+        let shards = u32::try_from(
+            cluster.data["spec"]["shards"]
+                .as_u64()
+                .context("missing shard count")?,
+        )?;
+        ensure!(shards > 0, "empty shard layout");
         ensure!(
             request.current_units.saturating_sub(request.desired_units) == 1,
             "ClickHouse scale-down is limited to one replica per operation"
@@ -102,7 +99,13 @@ impl ClickHouseAdapter {
             cluster.data["spec"]["settings"]["enableDatabaseSync"].as_bool() == Some(true),
             "ClickHouse scale-down requires spec.settings.enableDatabaseSync=true"
         );
-        Self::validate_operator_status(cluster, request.current_units)
+        Self::validate_operator_status(
+            cluster,
+            request
+                .current_units
+                .checked_mul(shards)
+                .context("replica count overflow")?,
+        )
     }
 
     fn validate_operator_status(cluster: &DynamicObject, configured_units: u32) -> Result<()> {
@@ -179,6 +182,17 @@ impl ClickHouseAdapter {
             .context("cluster name is missing")?;
         // Count terminating Pods until deletion, even if readyReplicas already matches spec.
         let observed = u32::try_from(pods.len()).context("pod count exceeds u32")?;
+        let mut layout = (0..shards)
+            .map(|id| {
+                (
+                    id.to_string(),
+                    crate::adapter::ShardState {
+                        configured: configured_units,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
         let mut replica_ids = BTreeSet::new();
         let mut targets = BTreeMap::new();
         for pod in pods {
@@ -192,6 +206,12 @@ impl ClickHouseAdapter {
                 .name
                 .as_ref()
                 .context("ClickHouse Pod has no name")?;
+            if let Some(shard) = labels
+                .get("clickhouse.com/shard-id")
+                .and_then(|id| layout.get_mut(id))
+            {
+                shard.observed += 1;
+            }
             let replica = labels
                 .get("clickhouse.com/replica-id")
                 .and_then(|id| id.parse::<u32>().ok());
@@ -215,6 +235,10 @@ impl ClickHouseAdapter {
                 && id < configured_units
                 && replica_ids.insert((shard, id))
             {
+                layout
+                    .get_mut(&shard.to_string())
+                    .context("missing shard")?
+                    .healthy += 1;
                 let status = pod.status.as_ref().context("missing pod status")?;
                 let ip = status
                     .pod_ip
@@ -244,7 +268,9 @@ impl ClickHouseAdapter {
             configured_units,
             observed_units: Some(observed),
             healthy_units: Self::current_condition(cluster, "Healthy").then_some(ready),
-            observation_only_reason: (shards != 1).then(|| format!("observing {shards} ClickHouse shards; replica scaling requires exactly one shard")),
+            shards: layout,
+            target_uid: cluster.metadata.uid.clone(),
+            observation_only_reason: None,
             operation_in_progress,
             resource_version: cluster
                 .metadata
@@ -272,14 +298,13 @@ fn inventory_target(request: &ScaleRequest, target: &MetricTarget) -> Result<Met
             .get("clickhouse.com/replica-id")
             .context("missing replica id")?
             .parse::<u32>()?;
+        let shard = identity
+            .labels
+            .get("clickhouse.com/shard-id")
+            .context("missing shard id")?
+            .parse::<u32>()?;
         ensure!(
-            identity
-                .labels
-                .get("clickhouse.com/shard-id")
-                .map(String::as_str)
-                == Some("0")
-                && replica < request.current_units
-                && replicas.insert(replica),
+            replica < request.current_units && replicas.insert((shard, replica)),
             "invalid scaling topology for {name}"
         );
         if !down || replica >= request.desired_units {
@@ -287,7 +312,10 @@ fn inventory_target(request: &ScaleRequest, target: &MetricTarget) -> Result<Met
         }
     }
     ensure!(
-        replicas.len() == request.current_units as usize,
+        !replicas.is_empty()
+            && replicas.last().is_some_and(|(id, _)| (u64::from(*id) + 1)
+                * u64::from(request.current_units)
+                == replicas.len() as u64),
         "incomplete set of ClickHouse replicas"
     );
     Ok(selected)
@@ -401,7 +429,6 @@ impl ScalingAdapter for ClickHouseAdapter {
             return Ok(ScaleRequestOutcome::NoChange);
         }
 
-        let mut current_request = request.clone();
         if request.desired_units < request.current_units {
             if !self.allow_scale_down {
                 return Ok(ScaleRequestOutcome::Blocked {
@@ -420,10 +447,10 @@ impl ScalingAdapter for ClickHouseAdapter {
                     )
                 })?;
             Self::validate_scale_down_cluster(&cluster, request)?;
-            current_request.resource_version = cluster
-                .metadata
-                .resource_version
-                .context("ClickHouseCluster metadata.resourceVersion is missing")?;
+            ensure!(
+                cluster.metadata.resource_version.as_ref() == Some(&request.resource_version),
+                "target changed since inventory; reobserve before scale-down"
+            );
         }
 
         if self.mode == ActuationMode::DryRun {
@@ -435,16 +462,13 @@ impl ScalingAdapter for ClickHouseAdapter {
             .patch(
                 &self.cluster_name,
                 &PatchParams::default(),
-                &Patch::Merge(Self::scale_patch(&current_request)),
+                &Patch::Merge(Self::scale_patch(request)),
             )
             .await
             .with_context(|| {
                 format!(
                     "failed to patch ClickHouseCluster {}/{} from {} to {} replicas",
-                    self.namespace,
-                    self.cluster_name,
-                    current_request.current_units,
-                    current_request.desired_units
+                    self.namespace, self.cluster_name, request.current_units, request.desired_units
                 )
             })?;
         let resource_version = updated
@@ -592,7 +616,7 @@ mod tests {
     }
 
     #[test]
-    fn discovers_distinct_replicas_across_shards_for_observation_only() {
+    fn discovers_distinct_replicas_across_shards() {
         let mut cluster = healthy_cluster(2);
         cluster.data["spec"]["shards"] = json!(2);
         cluster.data["status"]["readyReplicas"] = json!(4);
@@ -607,7 +631,18 @@ mod tests {
         }
         let observe = |pods: &[Pod]| ClickHouseAdapter::observation(&cluster, pods, "lab").unwrap();
         let stable = observe(&pods);
-        assert!(stable.observation_only_reason.is_some());
+        assert_eq!(stable.shards.len(), 2);
+        let retiring = inventory_target(&request(2, 1, 6), &stable.metric_target).unwrap();
+        assert_eq!(retiring.pods.len(), 2);
+        assert!(
+            retiring
+                .pods
+                .values()
+                .all(|p| p.labels["clickhouse.com/replica-id"] == "1")
+        );
+        assert!(
+            ClickHouseAdapter::validate_scale_down_cluster(&cluster, &request(2, 1, 6)).is_ok()
+        );
         assert!(!stable.operation_in_progress);
         assert_eq!(stable.configured_units, 2);
         assert_eq!(stable.healthy_units, Some(4));

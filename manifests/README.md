@@ -9,7 +9,7 @@ kubectl config current-context  # expected lab context is kind-clickhouse-lab
 WATCH_NAMESPACE=clickhouse-lab cargo run --locked --quiet --bin observe-clickhouse -- analytics | jq .
 ```
 
-Both binaries use `PROMETHEUS_URL`, defaulting to `http://localhost:9090`.
+The controller and both read-only commands use `PROMETHEUS_URL`, defaulting to `http://localhost:9090`.
 Set it to the reachable Prometheus base URL in other environments. A controller
 running inside a Pod needs an address reachable from that Pod. The client uses
 a three-second connect timeout and an eight-second overall timeout per request.
@@ -23,6 +23,86 @@ The controller uses the same provider for policies in Observe and Apply.
 Use `spec.mode: Observe` for integration tests. The controller watches every
 policy in `WATCH_NAMESPACE`, including policies already in Apply. The sample
 above is independent of those policies.
+
+## Preview per-shard replica scaling
+
+Run from the repository root with the intended kubeconfig context. If the
+local Prometheus endpoint is unavailable, run this in a separate terminal
+and stop it with Ctrl-C after testing.
+
+```sh
+kubectl --context kind-clickhouse-lab -n monitoring port-forward svc/monitoring-kube-prometheus-prometheus 9090:9090
+```
+
+The lab example uses **Apply** with symmetric scale-up enabled and scale-down
+disabled. Applying the manifest allows real replica changes. The preview
+forces Observe and ignores input status. It requires no installed
+DatabaseAutoscaler CRD. Each invocation starts a fresh stabilization window.
+Only continuous reconciliation persists observations and the operation journal.
+
+```sh
+kubectl config current-context
+policy=manifests/example-clickhouse-autoscaler.yaml
+cargo run --locked --quiet --bin preview-plan -- "$policy" | jq '.shards'
+sed 's/strategy: Symmetric/strategy: Asymmetric/' "$policy" |
+  cargo run --locked --quiet --bin preview-plan -- /dev/stdin |
+  jq '{scalingStrategy,shards,totalPlannedReplicas,conditions}'
+```
+
+Each shard starts with `ceil(sum(server CPU millicores) / targetMillicores)`.
+The replica bounds and any active UTC scheduled floor apply **per shard**.
+In `status.shards[]`, `recommendedReplicas` shows this bounded demand.
+`plannedReplicas` includes safety checks, timing, step limits and strategy.
+`totalRecommendedReplicas` and `totalPlannedReplicas` sum those columns.
+For symmetric plans the top-level recommendation is the largest shard
+recommendation. The asymmetric preview omits that scalar.
+
+| spec.replicaScaling.strategy | Demand of 4 and 2 after checks | Behavior on clickhouse.com/v1alpha1 |
+| --- | --- | --- |
+| Symmetric | 4 and 4 | One patch to `spec.replicas` in Apply |
+| Asymmetric | 4 and 2 | Preview only, even in Apply |
+| Block omitted | 4 and 4 | Multi-shard preview only, existing single-shard behavior preserved |
+
+The operator exposes one shared replica count. No strategy changes shard count.
+For multi-shard writes, explicitly select Symmetric and set `spec.mode` to
+Apply. Install the updated CRD before starting the new controller. Regenerate
+it with `cargo run --locked --quiet --bin crdgen > manifests/databaseautoscaler-crd.yaml`.
+
+### Tune the example policy
+
+- `metrics.cpu` controls freshness and the per-replica CPU target. The example
+  requires mean CPU at least 120% of target for growth or at most 70% for
+  reduction. Both thresholds default to 100%. `maxSkewRatio` compares the
+  busiest replica to the shard mean. Skew, memory and concurrency thresholds
+  produce diagnostics only.
+- `scaleUp` controls stabilization, cooldown and maximum growth per shard.
+  Omitted settings allow immediate growth within bounds. The minimum replica
+  count takes priority over the growth step. Repeated scrapes with the same
+  timestamp do not advance stabilization.
+- `workloadAnalysis.enabled` enables table ranking by query CPU, with
+  latency estimated from pooled 60-second histogram buckets. Adjust
+  `metrics.latency`, `metrics.workload` and `workloadAnalysis` for the
+  percentile, alert threshold, sample count, coverage, dominance and list size.
+  CPU shares refer to query CPU within each origin, separate from server CPU.
+  Initial and child populations remain separate. Overlapping credits can
+  distort shares, so detected overlap yields Unknown. Attribution is an estimate.
+- Advisory reports evidence without vetoing growth. Enforce requires an
+  eligible dominant replicated SELECT workload on the shard requesting CPU
+  growth. Missing evidence, ambiguous mappings and non-replicated workloads
+  cannot trigger that growth. A minimum or scheduled floor still applies.
+  In symmetric mode another eligible shard can raise the count for all shards.
+  Distributed mappings must resolve to the target cluster and match inventory.
+- `scaleDown.enabled` defaults to false. Symmetric reduction requires every
+  shard to permit it. A single step retires **one replica in each shard**.
+  Multi-shard policies and policies with an explicit strategy check replication
+  health, active counts, queue and delay limits under `metrics.replication`.
+  Missing evidence blocks reduction and successful convergence. ClickHouse
+  database synchronization must be enabled for reduction. The controller
+  does not drain connections or migrate local table data.
+- Each journal entry records the shard changes. A pending request is checked
+  against current target identity, layout, policy and fresh measurements.
+  A successful patch enters convergence. Inspect `conditions` and each
+  shard's `replicationIssue` if readiness stalls.
 
 ## Inspect the table inventory
 
@@ -39,14 +119,14 @@ and patch the target cluster, watch and list policies and patch their status.
 Existing installations should update the Role from `rbac.yaml` to remove
 the old Secret and Service proxy grants.
 
-On a supported single-shard target, scale-up previews check all current replicas.
+Scale-up previews on supported targets check all current replicas.
 The controller checks again before applying a request. Scale-down checks only
-the retiring replica immediately before a permitted request. Routine CPU
-observations and unchanged capacity do not require inventory queries.
+the retiring replica in each shard immediately before a permitted request.
+Replication checks and workload analysis separately use full inventory.
 
 For each required Pod the adapter checks the latest successful scrape, the
-`tables` collector health, last success and reported row count. The allowed
-age is the smaller of `spec.metrics.cpu.maxAgeSeconds` and 60 seconds.
+`tables` collector health, last success and reported row count. The controller uses
+`spec.metrics.tableInventory.maxAgeSeconds` (default 60 seconds).
 All inventory rows must come from the same scrape as that Pod's health
 metrics. An explicit zero row count with a healthy collector is valid.
 Missing, stale, duplicate or incomplete inventories stop the request.
@@ -63,12 +143,12 @@ after collection may appear only on the next scrape.
 - Each entry in `pods` identifies one replica by namespace, cluster, shard,
   replica and Pod name. Replica numbers repeat across shards. `shards` and
   `totals` summarize the physical servers. Configured replicas are per shard.
-  Multiple shards support observation only, even in Apply mode.
+  See the strategy and opt-in rules below for multi-shard writes.
 - `resources.server_cpu_millicores` is 1000 times the sum of the native
   ClickHouse CGroupUserTime and CGroupSystemTime core-ratio gauges. These
   sample the server cgroup, so sidecar CPU and the old Metrics Server averaging
   window are excluded. Check the target against observed load before enabling
-  Apply. The policy still uses total millicores and the existing replica bounds.
+  Apply. The policy sums millicores independently within each shard.
   Resident memory is in bytes. Executing queries are concurrent server queries.
 - `initial_workload_60s` reports completed and failed client queries, QPS
   (completed divided by 60), and read and written bytes. Workload counts are
@@ -79,7 +159,7 @@ after collection may appear only on the next scrape.
 - A failed collector, a missing value or a missing shared window produces
   `null` for affected workloads. Check `workload_error` and
   `workload_complete`. A healthy collector may report a real zero.
-  Sidecar workload is diagnostic. Only native CPU drives the scaling formula.
+  Native CPU drives demand. Optional workload enforcement can veto growth.
 
 ## Source validation
 
@@ -96,7 +176,7 @@ mismatched native observations prevent scaling. The oldest native scrape
 sets the policy observation time. The age bound is `spec.metrics.cpu.maxAgeSeconds`
 (default 60 seconds in the standalone sample). Workload collection also
 requires a successful workload collector and a fresh 60-second window end.
-The search for aligned workload windows looks back at most 120 seconds.
+The controller uses `spec.metrics.workload.maxAgeSeconds` for the window search.
 
 To distinguish a healthy scrape from a failing collector, compare these in
 the Prometheus query UI.
@@ -170,5 +250,5 @@ during the upgrade. Keep the existing resources to preserve their journals.
    ```
 
    Return to Apply only after reviewing recommendations and protecting any
-   data unique to retiring replicas. The checked-in lab example uses Apply.
-   Check the scale-down setting separately before using it.
+   data unique to retiring replicas. The checked-in example uses Apply
+   with scale-down disabled.

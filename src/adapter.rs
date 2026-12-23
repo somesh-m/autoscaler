@@ -18,6 +18,8 @@ pub struct PodIdentity {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Observation {
+    pub shards: BTreeMap<String, ShardState>,
+    pub target_uid: Option<String>,
     pub configured_units: u32,
     pub observed_units: Option<u32>,
     pub healthy_units: Option<u32>,
@@ -72,4 +74,11 @@ pub trait ScalingAdapter: Send + Sync {
         Ok(Vec::new())
     }
     async fn request_scale(&self, request: &ScaleRequest) -> Result<ScaleRequestOutcome>;
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShardState {
+    pub configured: u32,
+    pub observed: u32,
+    pub healthy: u32,
 }

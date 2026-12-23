@@ -87,7 +87,10 @@ impl<A: ScalingAdapter, M: MetricsProvider> Controller<A, M> {
                 return Err(error);
             }
         };
-        if observation.operation_in_progress || observation.observation_only_reason.is_some() {
+        if observation.shards.len() > 1
+            || observation.operation_in_progress
+            || observation.observation_only_reason.is_some()
+        {
             self.reset_scale_down_samples();
             return Ok(ReconcileOutcome::NoChange);
         }
@@ -256,6 +259,8 @@ mod tests {
                 configured_units: self.current,
                 observed_units: Some(self.current),
                 healthy_units: Some(self.current),
+                shards: Default::default(),
+                target_uid: None,
                 observation_only_reason: None,
                 operation_in_progress: false,
                 resource_version: "123".into(),
@@ -316,6 +321,8 @@ mod tests {
                 configured_units: 3,
                 observed_units: Some(3),
                 healthy_units: Some(3),
+                shards: Default::default(),
+                target_uid: None,
                 observation_only_reason: None,
                 operation_in_progress: false,
                 resource_version: "123".into(),
@@ -348,6 +355,8 @@ mod tests {
                 configured_units: current,
                 observed_units: Some(current),
                 healthy_units: Some(current),
+                shards: Default::default(),
+                target_uid: None,
                 observation_only_reason: None,
                 operation_in_progress: false,
                 resource_version: format!("rv-{current}"),
@@ -376,6 +385,9 @@ mod tests {
                 requests: Mutex::new(Vec::new()),
             },
             FakeMetrics(Ok(WorkloadMetrics {
+                replicas: vec![],
+                analysis: Default::default(),
+                replication_issues: Default::default(),
                 sampled_units: 3,
                 total_cpu_millis: 2998.58,
                 observed_at: "2026-12-22T08:00:00Z".into(),
@@ -401,6 +413,9 @@ mod tests {
                 requests: Mutex::new(Vec::new()),
             },
             FakeMetrics(Ok(WorkloadMetrics {
+                replicas: vec![],
+                analysis: Default::default(),
+                replication_issues: Default::default(),
                 sampled_units: 3,
                 total_cpu_millis: 500.0,
                 observed_at: "2026-12-22T08:00:00Z".into(),
@@ -427,6 +442,9 @@ mod tests {
                 requests: Mutex::new(Vec::new()),
             },
             FakeMetrics(Ok(WorkloadMetrics {
+                replicas: vec![],
+                analysis: Default::default(),
+                replication_issues: Default::default(),
                 sampled_units: 5,
                 total_cpu_millis: 500.0,
                 observed_at: "2026-12-22T08:00:00Z".into(),
@@ -461,6 +479,9 @@ mod tests {
     #[tokio::test]
     async fn metric_failure_resets_consecutive_scale_down_samples() {
         let low = || WorkloadMetrics {
+            replicas: vec![],
+            analysis: Default::default(),
+            replication_issues: Default::default(),
             sampled_units: 5,
             total_cpu_millis: 500.0,
             observed_at: "2026-12-22T08:00:00Z".into(),
@@ -516,6 +537,9 @@ mod tests {
                 requests: Mutex::new(Vec::new()),
             },
             FakeMetrics(Ok(WorkloadMetrics {
+                replicas: vec![],
+                analysis: Default::default(),
+                replication_issues: Default::default(),
                 sampled_units: 3,
                 total_cpu_millis: 2100.0,
                 observed_at: "2026-12-22T08:00:00Z".into(),
@@ -548,6 +572,9 @@ mod tests {
         let controller = Controller::new(
             FailingAdapter,
             FakeMetrics(Ok(WorkloadMetrics {
+                replicas: vec![],
+                analysis: Default::default(),
+                replication_issues: Default::default(),
                 sampled_units: 3,
                 total_cpu_millis: 2998.58,
                 observed_at: "2026-12-22T08:00:00Z".into(),
@@ -565,6 +592,9 @@ mod tests {
         let requests = Arc::new(AtomicU32::new(0));
         let metrics = |sampled_units| {
             FakeMetrics(Ok(WorkloadMetrics {
+                replicas: vec![],
+                analysis: Default::default(),
+                replication_issues: Default::default(),
                 sampled_units,
                 total_cpu_millis: 2998.58,
                 observed_at: "2026-12-22T08:00:00Z".into(),

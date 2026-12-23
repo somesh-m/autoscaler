@@ -1,3 +1,5 @@
+mod scaling;
+pub use scaling::*;
 use std::{str::FromStr, time::Duration};
 
 use anyhow::{Context, Result, ensure};
@@ -35,6 +37,13 @@ pub struct DatabaseAutoscalerSpec {
     pub min_replicas: u32,
     #[schemars(with = "i32", range(min = 1))]
     pub max_replicas: u32,
+    /// Multi-shard writes require both Apply and an explicit symmetric strategy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replica_scaling: Option<ReplicaScaling>,
+    #[serde(default)]
+    pub scale_up: ScaleUpSpec,
+    #[serde(default)]
+    pub workload_analysis: AnalysisSpec,
     pub metrics: MetricsSpec,
     #[serde(default = "default_reconcile_interval_seconds")]
     #[schemars(with = "i32", range(min = 5, max = 3600))]
@@ -60,6 +69,18 @@ pub struct TargetReference {
 #[serde(rename_all = "camelCase")]
 pub struct MetricsSpec {
     pub cpu: CpuMetricSpec,
+    #[serde(default)]
+    pub workload: WorkloadSpec,
+    #[serde(default)]
+    pub latency: LatencySpec,
+    #[serde(default)]
+    pub replication: ReplicationSpec,
+    #[serde(default)]
+    pub table_inventory: InventorySpec,
+    #[serde(default)]
+    pub memory: MemorySpec,
+    #[serde(default)]
+    pub concurrency: ConcurrencySpec,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
@@ -70,6 +91,15 @@ pub struct CpuMetricSpec {
     #[serde(default = "default_metric_max_age_seconds")]
     #[schemars(with = "i32", range(min = 5, max = 3600))]
     pub max_age_seconds: u32,
+    #[serde(default = "scaling::hundred")]
+    #[schemars(with = "i32", range(min = 100))]
+    pub scale_up_threshold_percent: u32,
+    #[serde(default = "scaling::hundred")]
+    #[schemars(with = "i32", range(min = 1, max = 100))]
+    pub scale_down_threshold_percent: u32,
+    #[serde(default = "scaling::two")]
+    #[schemars(range(min = 1.0))]
+    pub max_skew_ratio: f64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
@@ -127,6 +157,14 @@ pub struct ScheduledScalingSpec {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DatabaseAutoscalerStatus {
+    pub scaling_strategy: Option<Strategy>,
+    pub target_uid: Option<String>,
+    #[serde(default)]
+    pub shards: Vec<ShardStatus>,
+    pub total_configured_replicas: Option<i64>,
+    pub total_healthy_replicas: Option<i64>,
+    pub total_recommended_replicas: Option<i64>,
+    pub total_planned_replicas: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<i32>")]
     pub current_configured_replicas: Option<u32>,
@@ -159,6 +197,12 @@ pub struct DatabaseAutoscalerStatus {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ScalingOperation {
+    #[serde(default)]
+    pub strategy: Strategy,
+    #[serde(default)]
+    pub changes: Vec<ShardChange>,
+    pub target_uid: Option<String>,
+    pub policy_generation: Option<i64>,
     pub id: String,
     pub direction: ScalingDirection,
     #[schemars(with = "i32")]
@@ -237,6 +281,7 @@ pub fn default_scale_down_cooldown_seconds() -> u32 {
 
 impl DatabaseAutoscalerSpec {
     pub fn validate(&self) -> Result<()> {
+        self.validate_scaling()?;
         ensure!(self.min_replicas > 0, "minReplicas must be positive");
         ensure!(
             self.min_replicas <= self.max_replicas,
@@ -347,8 +392,20 @@ mod tests {
             },
             min_replicas: 3,
             max_replicas: 5,
+            replica_scaling: None,
+            scale_up: Default::default(),
+            workload_analysis: Default::default(),
             metrics: MetricsSpec {
+                memory: Default::default(),
+                concurrency: Default::default(),
+                table_inventory: Default::default(),
+                replication: Default::default(),
+                workload: Default::default(),
+                latency: Default::default(),
                 cpu: CpuMetricSpec {
+                    scale_up_threshold_percent: 100,
+                    scale_down_threshold_percent: 100,
+                    max_skew_ratio: 2.,
                     target_millicores: 600.0,
                     max_age_seconds: 60,
                 },

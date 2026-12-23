@@ -23,7 +23,8 @@ use crate::{
     adapter_factory::create_adapter,
     crd::{
         AutoscalerCondition, AutoscalerWarning, DatabaseAutoscaler, DatabaseAutoscalerStatus,
-        OperationMode, ScalingDirection, ScalingOperation, ScalingOperationPhase,
+        OperationMode, ScalingDirection, ScalingOperation, ScalingOperationPhase, ShardChange,
+        Strategy,
     },
     metrics::{MetricsProvider, WorkloadMetrics},
     policy::ScalingPolicy,
@@ -206,6 +207,90 @@ fn reset_failures(context: &OperatorContext, key: &str) {
         .remove(key);
 }
 
+/// Compute exactly what reconciliation would report without a CRD, status writes
+/// or replay of an operation stored in an input manifest.
+pub async fn preview(
+    mut resource: DatabaseAutoscaler,
+    client: Client,
+    prometheus: Prometheus,
+) -> Result<DatabaseAutoscalerStatus> {
+    resource.spec.validate()?;
+    resource.spec.mode = OperationMode::Observe;
+    resource.status = None;
+    let namespace = resource
+        .namespace()
+        .context("preview requires metadata.namespace")?;
+    let (adapter, metrics) = create_adapter(client, &namespace, &resource.spec, prometheus)?;
+    Ok(
+        evaluate_resource(&resource, adapter.as_ref(), metrics.as_ref(), Utc::now())
+            .await?
+            .status,
+    )
+}
+
+fn clear_plan(status: &mut DatabaseAutoscalerStatus) {
+    status.shards.clear();
+    status.total_recommended_replicas = None;
+    status.total_planned_replicas = None;
+    status.recommended_replicas = None;
+}
+
+fn measured_capacity(
+    resource: &DatabaseAutoscaler,
+    observation: &Observation,
+    metrics: &WorkloadMetrics,
+    status: &mut DatabaseAutoscalerStatus,
+    now: DateTime<Utc>,
+) -> Result<CapacityRecommendation> {
+    if observation.shards.is_empty() {
+        return recommend_capacity(
+            resource,
+            observation.configured_units,
+            metrics.total_cpu_millis,
+            now,
+        );
+    }
+    let rows = crate::policy::shards::plan(resource, observation, metrics, now)?;
+    let recommended = rows
+        .iter()
+        .map(|s| s.recommended_replicas)
+        .max()
+        .context("no shard recommendation")?;
+    let desired = rows
+        .iter()
+        .map(|s| s.planned_replicas)
+        .max()
+        .context("no shard plan")?;
+    status.total_recommended_replicas =
+        Some(rows.iter().map(|s| i64::from(s.recommended_replicas)).sum());
+    status.total_planned_replicas = Some(rows.iter().map(|s| i64::from(s.planned_replicas)).sum());
+    status.shards = rows;
+    Ok(CapacityRecommendation {
+        recommended,
+        desired,
+        source: "per-shard demand and scheduled capacity",
+    })
+}
+
+fn unsupported(
+    resource: &DatabaseAutoscaler,
+    observation: &Observation,
+) -> Option<(&'static str, &'static str)> {
+    if resource.spec.strategy() == Strategy::Asymmetric {
+        Some((
+            "UnsupportedScalingStrategy",
+            "independent shard plans are previews only on this backend",
+        ))
+    } else if observation.shards.len() > 1 && resource.spec.replica_scaling.is_none() {
+        Some((
+            "MultiShardPreview",
+            "set replicaScaling.strategy to Symmetric to opt in to uniform multi-shard writes",
+        ))
+    } else {
+        None
+    }
+}
+
 struct CapacityRecommendation {
     recommended: u32,
     desired: u32,
@@ -263,6 +348,18 @@ where
     {
         status.low_load_since = None;
     }
+    status.scaling_strategy = Some(resource.spec.strategy());
+    status.target_uid = observation.target_uid.clone();
+    status.total_configured_replicas = Some(if observation.shards.is_empty() {
+        i64::from(observation.configured_units)
+    } else {
+        observation
+            .shards
+            .values()
+            .map(|s| i64::from(s.configured))
+            .sum()
+    });
+    status.total_healthy_replicas = observation.healthy_units.map(i64::from);
     status.current_configured_replicas = Some(observation.configured_units);
     status.observed_replicas = observation.observed_units;
     status.healthy_replicas = observation.healthy_units;
@@ -273,7 +370,7 @@ where
     // semantics. This also takes precedence over replaying a journaled plan.
     if let Some(reason) = &observation.observation_only_reason {
         status.low_load_since = None;
-        status.recommended_replicas = None;
+        clear_plan(&mut status);
         if !observation.operation_in_progress {
             let metrics = metrics_provider.collect(&observation.metric_target).await?;
             validate_metric_freshness(&metrics, now, resource.spec.metrics.cpu.max_age_seconds)?;
@@ -333,6 +430,7 @@ where
     }
 
     if observation.operation_in_progress {
+        clear_plan(&mut status);
         status.low_load_since = None;
         set_conditions(
             &mut status,
@@ -365,17 +463,36 @@ where
         recommended,
         desired,
         source,
-    } = recommend_capacity(
-        resource,
-        observation.configured_units,
-        metrics.total_cpu_millis,
-        now,
-    )?;
+    } = measured_capacity(resource, &observation, &metrics, &mut status, now)?;
     status.recommended_replicas = Some(recommended);
     status.observed_cpu_millicores = Some(metrics.total_cpu_millis);
     status.last_metric_observation_time = Some(metrics.observed_at.clone());
 
-    let healthy = observation.healthy_units == Some(observation.configured_units);
+    if let Some((reason, message)) = unsupported(resource, &observation) {
+        if resource.spec.strategy() == Strategy::Asymmetric {
+            status.recommended_replicas = None;
+        }
+        set_conditions(
+            &mut status,
+            vec![
+                condition("Scaling", "False", reason, message, generation, now),
+                condition(
+                    "Ready",
+                    if resource.spec.mode == OperationMode::Observe {
+                        "True"
+                    } else {
+                        "False"
+                    },
+                    reason,
+                    message,
+                    generation,
+                    now,
+                ),
+            ],
+        );
+        return Ok(Evaluation { status });
+    }
+    let healthy = observation.healthy_units.map(i64::from) == status.total_configured_replicas;
     let ready_condition = condition(
         "Ready",
         if healthy { "True" } else { "False" },
@@ -393,6 +510,25 @@ where
         now,
     );
 
+    if !status.shards.is_empty()
+        && desired == observation.configured_units
+        && status.shards.iter().any(|s| s.reason != "AtTarget")
+    {
+        let holds = status
+            .shards
+            .iter()
+            .map(|s| format!("{}: {}", s.id, s.reason))
+            .collect::<Vec<_>>()
+            .join(", ");
+        set_conditions(
+            &mut status,
+            vec![
+                condition("Scaling", "False", "ShardPlanHeld", &holds, generation, now),
+                ready_condition,
+            ],
+        );
+        return Ok(Evaluation { status });
+    }
     if recommended == observation.configured_units {
         status.low_load_since = None;
         set_conditions(
@@ -453,7 +589,7 @@ where
         return Ok(Evaluation { status });
     }
 
-    if direction == ScalingDirection::ScaleDown {
+    if direction == ScalingDirection::ScaleDown && status.shards.is_empty() {
         if !resource.spec.scale_down.enabled {
             status.low_load_since = None;
             set_conditions(
@@ -630,10 +766,58 @@ async fn reconcile_active_operation<A: ScalingAdapter + ?Sized, M: MetricsProvid
     let generation = resource.metadata.generation.unwrap_or_default();
     let operation = status.operation_journal[operation_index].clone();
 
+    let layout_matches = if operation.changes.is_empty() {
+        observation.shards.len() <= 1
+    } else {
+        operation.changes.len() == observation.shards.len()
+            && operation
+                .changes
+                .iter()
+                .zip(observation.shards.keys())
+                .all(|(change, id)| {
+                    &change.shard_id == id
+                        && change.from_replicas == operation.from_replicas
+                        && change.desired_replicas == operation.desired_replicas
+                })
+    };
+    if !layout_matches
+        || operation
+            .target_uid
+            .as_ref()
+            .is_some_and(|uid| Some(uid) != observation.target_uid.as_ref())
+    {
+        clear_plan(status);
+        set_conditions(
+            status,
+            vec![condition(
+                "Ready",
+                "False",
+                "OperationTopologyConflict",
+                "target identity or shard set changed; inspect pending operation",
+                generation,
+                now,
+            )],
+        );
+        return Ok(());
+    }
     if observation.configured_units == operation.desired_replicas {
-        let converged = !observation.operation_in_progress
-            && observation.observed_units == Some(operation.desired_replicas)
-            && observation.healthy_units == Some(operation.desired_replicas);
+        let expected = status.total_configured_replicas;
+        let mut converged = !observation.operation_in_progress
+            && observation.observed_units.map(i64::from) == expected
+            && observation.healthy_units.map(i64::from) == expected;
+        if converged
+            && (observation.shards.len() > 1
+                || (!observation.shards.is_empty() && resource.spec.replica_scaling.is_some()))
+        {
+            let sample = metrics_provider.collect(&observation.metric_target).await?;
+            validate_metric_freshness(&sample, now, resource.spec.metrics.cpu.max_age_seconds)?;
+            measured_capacity(resource, observation, &sample, status, now)?;
+            status.observed_cpu_millicores = Some(sample.total_cpu_millis);
+            status.last_metric_observation_time = Some(sample.observed_at);
+            converged = sample.replication_issues.is_empty();
+        } else {
+            clear_plan(status);
+        }
         let phase = if converged {
             ScalingOperationPhase::Succeeded
         } else {
@@ -718,23 +902,27 @@ async fn reconcile_active_operation<A: ScalingAdapter + ?Sized, M: MetricsProvid
         .and_then(|previous| previous.observed_generation)
         .is_some_and(|previous| previous != generation);
     // A window may open, expire or be disabled between journaling and application.
-    let plan_changed = if operation.phase == ScalingOperationPhase::Planned {
-        let recommendation = recommend_capacity(
-            resource,
-            operation.from_replicas,
-            operation
-                .observed_cpu_millicores
-                .context("planned operation missing CPU observation")?,
-            now,
-        )?;
-        recommendation.desired != operation.desired_replicas
-    } else {
-        false
-    };
+    let plan_changed =
+        if operation.changes.is_empty() && operation.phase == ScalingOperationPhase::Planned {
+            let recommendation = recommend_capacity(
+                resource,
+                operation.from_replicas,
+                operation
+                    .observed_cpu_millicores
+                    .context("planned operation missing CPU observation")?,
+                now,
+            )?;
+            recommendation.desired != operation.desired_replicas
+        } else {
+            false
+        };
     if operation.phase == ScalingOperationPhase::Planned
         && (resource.spec.mode == OperationMode::Observe
             || down_disabled
             || policy_changed
+            || operation.policy_generation.is_some_and(|g| g != generation)
+            || operation.strategy != resource.spec.strategy()
+            || unsupported(resource, observation).is_some()
             || plan_changed)
     {
         status.operation_journal[operation_index].phase = ScalingOperationPhase::Cancelled;
@@ -785,6 +973,7 @@ async fn reconcile_active_operation<A: ScalingAdapter + ?Sized, M: MetricsProvid
     }
 
     if observation.operation_in_progress {
+        clear_plan(status);
         set_conditions(
             status,
             vec![
@@ -813,12 +1002,7 @@ async fn reconcile_active_operation<A: ScalingAdapter + ?Sized, M: MetricsProvid
     // Only re-read before submitting a request, never while tracking convergence.
     let current = metrics_provider.collect(&observation.metric_target).await?;
     validate_metric_freshness(&current, now, resource.spec.metrics.cpu.max_age_seconds)?;
-    let recommendation = recommend_capacity(
-        resource,
-        observation.configured_units,
-        current.total_cpu_millis,
-        now,
-    )?;
+    let recommendation = measured_capacity(resource, observation, &current, status, now)?;
     status.observed_cpu_millicores = Some(current.total_cpu_millis);
     status.last_metric_observation_time = Some(current.observed_at);
     status.recommended_replicas = Some(recommendation.recommended);
@@ -1051,7 +1235,20 @@ fn plan_operation(
         .clone()
         .unwrap_or_else(|| resource.name_any());
     let timestamp = now.to_rfc3339();
+    let changes = status
+        .shards
+        .iter()
+        .map(|s| ShardChange {
+            shard_id: s.id.clone(),
+            from_replicas: s.configured_replicas,
+            desired_replicas: s.planned_replicas,
+        })
+        .collect();
     status.operation_journal.push(ScalingOperation {
+        changes,
+        strategy: resource.spec.strategy(),
+        target_uid: status.target_uid.clone(),
+        policy_generation: resource.metadata.generation,
         id: format!(
             "{identity}-{}-{from_replicas}-{desired_replicas}",
             now.timestamp_micros()
@@ -1079,6 +1276,7 @@ fn failure_status(
     let mut status = resource.status.clone().unwrap_or_default();
     status.low_load_since = None;
     status.observed_generation = Some(generation);
+    clear_plan(&mut status);
     status.warnings.clear();
     set_conditions(
         &mut status,
@@ -1132,6 +1330,7 @@ fn condition(
 
 #[cfg(test)]
 mod tests {
+    mod shards;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use async_trait::async_trait;
@@ -1249,8 +1448,20 @@ mod tests {
                 },
                 min_replicas: 2,
                 max_replicas: 6,
+                replica_scaling: None,
+                scale_up: Default::default(),
+                workload_analysis: Default::default(),
                 metrics: MetricsSpec {
+                    memory: Default::default(),
+                    concurrency: Default::default(),
+                    table_inventory: Default::default(),
+                    replication: Default::default(),
+                    workload: Default::default(),
+                    latency: Default::default(),
                     cpu: CpuMetricSpec {
+                        scale_up_threshold_percent: 100,
+                        scale_down_threshold_percent: 100,
+                        max_skew_ratio: 2.,
                         target_millicores: 700.0,
                         max_age_seconds: 60,
                     },
@@ -1271,6 +1482,8 @@ mod tests {
             configured_units: current,
             observed_units: Some(current),
             healthy_units: Some(current),
+            shards: Default::default(),
+            target_uid: None,
             observation_only_reason: None,
             operation_in_progress: progressing,
             resource_version: "123".into(),
@@ -1287,6 +1500,9 @@ mod tests {
 
     fn metrics_at(cpu: f64, observed_at: DateTime<Utc>) -> FakeMetrics {
         FakeMetrics(Ok(WorkloadMetrics {
+            replicas: vec![],
+            analysis: Default::default(),
+            replication_issues: Default::default(),
             sampled_units: 3,
             total_cpu_millis: cpu,
             observed_at: observed_at.to_rfc3339(),

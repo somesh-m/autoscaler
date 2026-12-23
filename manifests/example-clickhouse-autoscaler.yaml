@@ -14,8 +14,44 @@ spec:
     cpu:
       targetMillicores: 600
       maxAgeSeconds: 60
+      scaleUpThresholdPercent: 120
+      scaleDownThresholdPercent: 70
+      maxSkewRatio: 2
+    workload:
+      maxAgeSeconds: 60
+      minQuerySamples: 100
+      minCpuCoveragePercent: 80
+    latency:
+      enabled: true
+      percentile: 95
+      thresholdMilliseconds: 500
+    memory:
+      enabled: true
+      targetUtilizationPercent: 80
+    concurrency:
+      enabled: true
+      targetQueriesPerReplica: 10
+    replication:
+      maxAgeSeconds: 60
+      maxDelaySeconds: 10
+      maxQueueSize: 100
+      maxInsertsInQueue: 50
+    tableInventory:
+      maxAgeSeconds: 60
   reconcileIntervalSeconds: 15
   mode: Apply
+  replicaScaling:
+    strategy: Symmetric
+  scaleUp:
+    stabilizationWindowSeconds: 60
+    cooldownSeconds: 120
+    maxStep: 2
+  workloadAnalysis:
+    enabled: true
+    mode: Advisory
+    topTables: 5
+    dominantWorkloadThresholdPercent: 70
+    minAttributionCoveragePercent: 80
   scaleDown:
     enabled: false
     stabilizationWindowSeconds: 60

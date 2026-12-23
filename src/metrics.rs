@@ -5,6 +5,9 @@ use crate::adapter::MetricTarget;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorkloadMetrics {
+    pub replicas: Vec<ReplicaMetrics>,
+    pub analysis: std::collections::BTreeMap<String, crate::crd::WorkloadAnalysis>,
+    pub replication_issues: std::collections::BTreeMap<String, String>,
     pub sampled_units: u32,
     pub total_cpu_millis: f64,
     pub observed_at: String,
@@ -13,4 +16,16 @@ pub struct WorkloadMetrics {
 #[async_trait]
 pub trait MetricsProvider: Send + Sync {
     async fn collect(&self, target: &MetricTarget) -> Result<WorkloadMetrics>;
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReplicaMetrics {
+    pub pod: String,
+    pub shard: String,
+    pub replica: String,
+    pub cpu_millis: f64,
+    pub memory_bytes: f64,
+    pub memory_percent: Option<f64>,
+    pub executing_queries: f64,
+    pub observed_at: chrono::DateTime<chrono::Utc>,
 }

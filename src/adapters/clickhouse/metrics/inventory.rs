@@ -36,8 +36,7 @@ impl ClickHouseMetrics {
         &self,
         target: &MetricTarget,
     ) -> Result<BTreeMap<String, TableInventory>> {
-        // No inventory older than a minute can authorize a scale request.
-        let age = self.max_age.min(60);
+        let age = self.inventory_age;
         let query = selector(target, "exporter", NAMES, age, r#",collector=~"tables|""#)?;
         let series = self
             .prometheus

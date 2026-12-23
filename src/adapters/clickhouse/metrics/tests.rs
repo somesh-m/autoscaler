@@ -99,7 +99,7 @@ fn reports_per_replica_shard_and_cluster_using_latest_common_epoch() {
     let last = sidecar.get_mut("pod-3").unwrap();
     last.get_mut(END).unwrap()[1].value = 170.;
     last.get_mut(COMPLETED).unwrap()[1].value = 0.;
-    let report = assemble(&target(), native(), Ok(sidecar), 205., 60)
+    let report = assemble(&target(), native(), Ok(sidecar), 205., 60, 60)
         .unwrap()
         .report();
     assert_eq!(report["pods"][3]["replica"], 1);
@@ -143,7 +143,7 @@ fn missing_or_incompatible_workloads_are_never_zero_filled() {
         if v == 165. {
             last.get_mut(END).unwrap()[0].value = 160.;
         }
-        let report = assemble(&target(), native(), Ok(sidecar), 205., 60)
+        let report = assemble(&target(), native(), Ok(sidecar), 205., 60, 60)
             .unwrap()
             .report();
         assert!(report["totals"]["initial_workload_60s"].is_null());
@@ -153,7 +153,7 @@ fn missing_or_incompatible_workloads_are_never_zero_filled() {
             assert!(report["pods"][0]["workload_error"].is_string());
         }
     }
-    let report = assemble(&target(), native(), Ok(Targets::new()), 205., 60)
+    let report = assemble(&target(), native(), Ok(Targets::new()), 205., 60, 60)
         .unwrap()
         .report();
     assert_eq!(report["totals"]["workload_complete"], false);
@@ -188,12 +188,12 @@ fn refuses_bad_identities_duplicate_series_and_overlapping_workload_groups() {
 
 #[test]
 fn stale_future_retired_incomplete_and_failed_native_samples_block_policy() {
-    let check = |rows, now| assemble(&target(), rows, Ok(Targets::new()), now, 60);
+    let check = |rows, now| assemble(&target(), rows, Ok(Targets::new()), now, 60, 60);
     assert!(check(native(), 261.).is_err());
     assert!(check(native(), 199.).is_err());
     let mut new_pods = target();
     new_pods.pods.get_mut("pod-0").unwrap().started_at = 202;
-    assert!(assemble(&new_pods, native(), Ok(Targets::new()), 205., 60).is_err());
+    assert!(assemble(&new_pods, native(), Ok(Targets::new()), 205., 60, 60).is_err());
     let mut missing = native();
     missing.remove("pod-2");
     assert!(check(missing, 205.).is_err());
