@@ -34,8 +34,8 @@ and stop it with Ctrl-C after testing.
 kubectl --context kind-clickhouse-lab -n monitoring port-forward svc/monitoring-kube-prometheus-prometheus 9090:9090
 ```
 
-The lab example uses **Apply** with symmetric scale-up enabled and scale-down
-disabled. Applying the manifest allows real replica changes. The preview
+The lab example uses **Apply** with symmetric scale-up and scale-down
+enabled. Applying the manifest allows real replica changes. The preview
 forces Observe and ignores input status. It requires no installed
 DatabaseAutoscaler CRD. Each invocation starts a fresh stabilization window.
 Only continuous reconciliation persists observations and the operation journal.
@@ -226,6 +226,35 @@ pods ready, convergence and terminal outcome reflect the controller's first
 observations, so they may share a timestamp. Missing milestones are unknown.
 Older operations retain their original fields without reconstructed evidence.
 Deleting the policy also deletes its status and journal.
+
+## Run the controller in the kind lab
+
+`deployment.yaml` runs the controller in the cluster, so it restarts after a reboot
+and needs no port-forwards. It uses the `database-autoscaler` ServiceAccount and
+keeps the mode set in each policy. Run these from the repository root.
+
+```sh
+docker build -t clickhouse-autoscaler:0.1.0 .
+kind load docker-image clickhouse-autoscaler:0.1.0 --name clickhouse-lab
+kubectl --context kind-clickhouse-lab apply -f manifests/databaseautoscaler-crd.yaml -f manifests/rbac.yaml
+```
+
+**Stop any controller running outside the cluster first.** There is no leader
+election, and two controllers would both act on the same policy. For the same
+reason, keep the Deployment at one replica with the `Recreate` strategy.
+
+```sh
+kubectl --context kind-clickhouse-lab apply -f manifests/deployment.yaml
+kubectl --context kind-clickhouse-lab -n clickhouse-lab rollout status deployment/clickhouse-autoscaler
+kubectl --context kind-clickhouse-lab -n clickhouse-lab logs deployment/clickhouse-autoscaler -f
+```
+
+After a code change, build and load the image again. A rebuilt image with the same
+tag also needs `rollout restart deployment/clickhouse-autoscaler`.
+
+Kubernetes restarts the process if it exits. There is no health endpoint, so a
+process that hangs is not restarted. To pause the controller, scale the Deployment
+to zero. New ClickHouse Pods then get no traffic label.
 
 ## Query decision history in Loki
 
@@ -446,4 +475,4 @@ during the upgrade. Keep the existing resources to preserve their journals.
 
    Return to Apply only after reviewing recommendations and protecting any
    data unique to retiring replicas. The checked-in example uses Apply
-   with scale-down disabled.
+   with scale-down enabled.
