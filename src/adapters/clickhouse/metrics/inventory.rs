@@ -175,6 +175,7 @@ mod tests {
             pods: BTreeMap::from([(
                 "p".into(),
                 PodIdentity {
+                    uid: None,
                     ip: "10.0.0.1".into(),
                     started_at: 100,
                     labels: BTreeMap::from([

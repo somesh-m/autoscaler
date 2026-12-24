@@ -55,7 +55,7 @@ pub struct Instant {
     pub value: Sample,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Series {
     pub metric: Labels,
     pub values: Vec<Sample>,

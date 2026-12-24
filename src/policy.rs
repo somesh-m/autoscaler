@@ -10,6 +10,12 @@ pub struct ScalingPolicy {
 
 impl ScalingPolicy {
     pub fn desired_units(&self, total_cpu_millis: f64) -> Result<u32> {
+        Ok(self
+            .raw_units(total_cpu_millis)?
+            .clamp(self.min_units, self.max_units))
+    }
+
+    pub(super) fn raw_units(&self, total_cpu_millis: f64) -> Result<u32> {
         ensure!(self.min_units > 0, "minimum units must be positive");
         ensure!(
             self.min_units <= self.max_units,
@@ -29,7 +35,7 @@ impl ScalingPolicy {
         );
 
         let desired = (total_cpu_millis / self.target_cpu_millis_per_unit).ceil() as u32;
-        Ok(desired.clamp(self.min_units, self.max_units))
+        Ok(desired)
     }
 
     pub fn bounded_desired_units(

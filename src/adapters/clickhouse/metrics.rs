@@ -1,6 +1,7 @@
 //! Prometheus interpretation is local to ClickHouse. Only server CPU feeds policy.
 mod evidence;
 mod inventory;
+mod readiness;
 pub use inventory::{Table, TableInventory};
 
 use std::{
@@ -17,7 +18,7 @@ use serde_json::json;
 
 use crate::{
     adapter::{MetricTarget, PodIdentity},
-    metrics::{MetricsProvider, WorkloadMetrics},
+    metrics::{MetricFailure, MetricsProvider, WorkloadMetrics},
     prometheus::{Prometheus, Sample, Series},
 };
 
@@ -269,6 +270,7 @@ fn value(rows: &Scrapes, name: &str, timestamp: f64) -> Result<f64> {
     let point = rows
         .get(name)
         .and_then(|v| v.iter().rev().find(|s| s.timestamp == timestamp))
+        .context(MetricFailure::Incomplete)
         .with_context(|| format!("missing {name} at scrape {timestamp}"))?;
     ensure!(
         point.value.is_finite() && point.value >= 0.0,
@@ -287,12 +289,19 @@ fn latest(rows: &Scrapes, now: f64, max_age: u32, identity: &PodIdentity) -> Res
     let up = rows
         .get("up")
         .and_then(|v| v.last())
+        .context(MetricFailure::Incomplete)
         .context("missing scrape health")?;
-    ensure!(
-        fresh(up.timestamp, now, max_age, identity),
-        "stale or future scrape"
-    );
-    ensure!(up.value == 1.0, "scrape target down");
+    if !fresh(up.timestamp, now, max_age, identity) {
+        let issue = if up.timestamp > now {
+            MetricFailure::Invalid
+        } else {
+            MetricFailure::Stale
+        };
+        return Err(issue).context("stale or future scrape");
+    }
+    if up.value != 1.0 {
+        return Err(MetricFailure::Unavailable).context("scrape target down");
+    }
     Ok(up.timestamp)
 }
 
@@ -389,7 +398,9 @@ impl ClickHouseMetrics {
             target,
             "clickhouse-server",
             NATIVE,
-            native.context("native ClickHouse metrics unavailable")?,
+            native
+                .context(MetricFailure::Unavailable)
+                .context("native ClickHouse metrics unavailable")?,
         )?;
         let exporter = exporter.and_then(|s| index(target, "exporter", SIDECAR, s));
         let now = Utc::now().timestamp_millis() as f64 / 1000.0;
@@ -425,6 +436,7 @@ fn assemble(
         ensure!(cluster.get_or_insert(name) == &name, "mixed clusters");
         let rows = native
             .get(pod)
+            .context(MetricFailure::Incomplete)
             .with_context(|| format!("missing native metrics for {pod}"))?;
         let scrape = latest(rows, now, age, identity)
             .with_context(|| format!("invalid native scrape for {pod}"))?;

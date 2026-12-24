@@ -1,3 +1,5 @@
+mod events;
+mod explain;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -11,7 +13,7 @@ use kube::{
     Api, Client, ResourceExt,
     api::{ListParams, Patch, PatchParams},
     runtime::{
-        controller::{Action, Controller as KubeController},
+        controller::{Action, Controller as KubeController, Error as ControllerError},
         watcher,
     },
 };
@@ -24,9 +26,10 @@ use crate::{
     crd::{
         AutoscalerCondition, AutoscalerWarning, DatabaseAutoscaler, DatabaseAutoscalerStatus,
         OperationMode, ScalingDirection, ScalingOperation, ScalingOperationPhase, ShardChange,
-        Strategy,
+        Strategy, TrafficStatus,
     },
-    metrics::{MetricsProvider, WorkloadMetrics},
+    logging::{self, Level},
+    metrics::{MetricFailure, MetricsProvider, WorkloadMetrics},
     policy::ScalingPolicy,
     prometheus::Prometheus,
 };
@@ -68,8 +71,13 @@ pub async fn run(client: Client, namespace: &str, prometheus: Prometheus) {
         .run(reconcile, error_policy, context)
         .for_each(|result| async move {
             match result {
-                Ok((object, _)) => println!("Reconciled {object:?}"),
-                Err(error) => eprintln!("Controller stream error: {error}"),
+                // error_policy already logged the failure with its retry delay.
+                Ok(_) | Err(ControllerError::ReconcilerFailed(..)) => {}
+                Err(error) => logging::emit(
+                    Level::Error,
+                    "controller_stream_error",
+                    json!({ "error": error.to_string() }),
+                ),
             }
         })
         .await;
@@ -82,7 +90,6 @@ async fn reconcile(
     let name = resource.name_any();
     let key = format!("{}/{}", context.namespace, name);
     let interval = resource.spec.reconcile_interval();
-    let generation = resource.metadata.generation.unwrap_or_default();
     let now = Utc::now();
 
     if let Err(error) = resource.spec.validate() {
@@ -114,7 +121,12 @@ async fn reconcile(
         match evaluate_resource(&resource, adapter.as_ref(), metrics.as_ref(), now).await {
             Ok(evaluation) => evaluation,
             Err(error) => {
-                let status = failure_status(&resource, "ReconcileError", &error.to_string(), now);
+                let status = failure_status(
+                    &resource,
+                    failure_reason(&error),
+                    &format!("{error:#}"),
+                    now,
+                );
                 patch_status(&context, &resource, &status).await?;
                 return Err(OperatorError::Reconcile(error));
             }
@@ -122,10 +134,6 @@ async fn reconcile(
 
     patch_status(&context, &resource, &evaluation.status).await?;
     reset_failures(&context, &key);
-    println!(
-        "DatabaseAutoscaler {}/{} generation {} reconciled",
-        context.namespace, name, generation
-    );
     Ok(Action::requeue(interval))
 }
 
@@ -146,12 +154,11 @@ fn error_policy(
     };
     let exponent = failures.saturating_sub(1).min(4);
     let seconds = 5_u64.saturating_mul(1_u64 << exponent).min(60);
-    eprintln!(
-        "Reconciliation error for {} (attempt {}), retrying in {}s: {}",
-        resource.name_any(),
-        failures,
-        seconds,
-        error
+    events::log(
+        &resource,
+        Level::Error,
+        "reconcile_error",
+        json!({"attempt": failures, "retrySeconds": seconds, "error": error.to_string()}),
     );
     Action::requeue(Duration::from_secs(seconds))
 }
@@ -187,16 +194,18 @@ async fn patch_status(
     }
     let api = Api::<DatabaseAutoscaler>::namespaced(context.client.clone(), &context.namespace);
     let resource_version = resource.resource_version().unwrap_or_default();
-    api.patch_status(
-        &resource.name_any(),
-        &PatchParams::default(),
-        &Patch::Merge(json!({
-            "metadata": {"resourceVersion": resource_version},
-            "status": status
-        })),
-    )
-    .await?;
-    Ok(())
+    let written = api
+        .patch_status(
+            &resource.name_any(),
+            &PatchParams::default(),
+            &Patch::Merge(json!({
+                "metadata": {"resourceVersion": resource_version},
+                "status": status
+            })),
+        )
+        .await;
+    events::evaluated(resource, status, written.is_ok());
+    written.map(drop)
 }
 
 fn reset_failures(context: &OperatorContext, key: &str) {
@@ -338,6 +347,10 @@ where
     resource.spec.validate()?;
     let generation = resource.metadata.generation.unwrap_or_default();
     let observation = adapter.observe().await?;
+    let finish = |mut status: DatabaseAutoscalerStatus| {
+        explain::finish(resource, &observation, &mut status, now)?;
+        Ok(Evaluation { status })
+    };
     let mut status = resource.status.clone().unwrap_or_default();
     if status
         .current_configured_replicas
@@ -365,6 +378,13 @@ where
     status.healthy_replicas = observation.healthy_units;
     status.observed_generation = Some(generation);
     status.warnings.clear();
+    status.traffic = None;
+    if resource.spec.traffic_management.enabled
+        && resource.spec.mode == OperationMode::Apply
+        && observation.observation_only_reason.is_none()
+    {
+        status.traffic = admit_traffic(resource, adapter, &observation, &status).await;
+    }
 
     // A topology can be measurable without supporting the policy's unit
     // semantics. This also takes precedence over replaying a journaled plan.
@@ -398,7 +418,7 @@ where
                 ),
             ],
         );
-        return Ok(Evaluation { status });
+        return finish(status);
     }
 
     if let Some(active_index) = status
@@ -418,6 +438,20 @@ where
         )
         .await?;
         let operation = &status.operation_journal[active_index];
+        // On error the stored operation stays active, so the next cycle retries.
+        if matches!(
+            operation.phase,
+            ScalingOperationPhase::Cancelled | ScalingOperationPhase::Failed
+        ) && operation
+            .timeline
+            .as_ref()
+            .is_some_and(|t| t.drain_started_at.is_some())
+        {
+            adapter
+                .undrain_traffic(&observation.metric_target)
+                .await
+                .context("failed to return drained replicas to service")?;
+        }
         if (operation.direction == ScalingDirection::ScaleUp
             && operation.phase != ScalingOperationPhase::Cancelled)
             || (operation.phase == ScalingOperationPhase::Converging
@@ -426,7 +460,7 @@ where
         {
             status.warnings = operation.warnings.clone();
         }
-        return Ok(Evaluation { status });
+        return finish(status);
     }
 
     if observation.operation_in_progress {
@@ -453,7 +487,7 @@ where
                 ),
             ],
         );
-        return Ok(Evaluation { status });
+        return finish(status);
     }
 
     let previous_metric_observation_time = status.last_metric_observation_time.clone();
@@ -490,7 +524,7 @@ where
                 ),
             ],
         );
-        return Ok(Evaluation { status });
+        return finish(status);
     }
     let healthy = observation.healthy_units.map(i64::from) == status.total_configured_replicas;
     let ready_condition = condition(
@@ -527,7 +561,7 @@ where
                 ready_condition,
             ],
         );
-        return Ok(Evaluation { status });
+        return finish(status);
     }
     if recommended == observation.configured_units {
         status.low_load_since = None;
@@ -545,7 +579,7 @@ where
                 ready_condition,
             ],
         );
-        return Ok(Evaluation { status });
+        return finish(status);
     }
 
     let direction = if recommended > observation.configured_units {
@@ -553,10 +587,14 @@ where
     } else {
         ScalingDirection::ScaleDown
     };
-    let reason = format!(
-        "{source} recommends scaling from {} to {desired} replicas (raw recommendation {recommended})",
-        observation.configured_units
-    );
+    let reason = if status.shards.is_empty() {
+        format!(
+            "{source} recommends scaling from {} to {desired} replicas (raw recommendation {recommended})",
+            observation.configured_units
+        )
+    } else {
+        explain::plan_message(&status.shards, observation.configured_units, desired)
+    };
     // Keep scale-up previews. A lower recommendation alone doesn't retire a replica.
     if direction == ScalingDirection::ScaleUp {
         let request = scale_request(
@@ -567,7 +605,7 @@ where
             reason.clone(),
         );
         status.warnings = assess_warnings(adapter, &request, &observation.metric_target).await?;
-        log_warnings(&status.warnings);
+        log_warnings(resource, &status.warnings);
     }
 
     if resource.spec.mode == OperationMode::Observe {
@@ -586,7 +624,7 @@ where
                 ready_condition,
             ],
         );
-        return Ok(Evaluation { status });
+        return finish(status);
     }
 
     if direction == ScalingDirection::ScaleDown && status.shards.is_empty() {
@@ -606,7 +644,7 @@ where
                     ready_condition,
                 ],
             );
-            return Ok(Evaluation { status });
+            return finish(status);
         }
 
         if !healthy {
@@ -625,7 +663,7 @@ where
                     ready_condition,
                 ],
             );
-            return Ok(Evaluation { status });
+            return finish(status);
         }
 
         if let Some(last_request) = status.last_scaling_request_time.as_deref() {
@@ -648,7 +686,7 @@ where
                         ready_condition,
                     ],
                 );
-                return Ok(Evaluation { status });
+                return finish(status);
             }
             // Older controllers omitted cleared timestamps from status merge patches.
             if let Some(since) = status.low_load_since.as_deref()
@@ -687,7 +725,7 @@ where
                         ready_condition,
                     ],
                 );
-                return Ok(Evaluation { status });
+                return finish(status);
             }
         };
         let stabilization = chrono::Duration::seconds(i64::from(
@@ -708,7 +746,7 @@ where
                     ready_condition,
                 ],
             );
-            return Ok(Evaluation { status });
+            return finish(status);
         }
     } else {
         status.low_load_since = None;
@@ -727,15 +765,6 @@ where
         operation_warnings,
         now,
     );
-    println!(
-        "planned {:?} operation for {}/{}: current={}, desired={}, reason={}",
-        direction,
-        resource.namespace().unwrap_or_default(),
-        resource.spec.target_ref.name,
-        observation.configured_units,
-        desired,
-        reason
-    );
     status.low_load_since = None;
     set_conditions(
         &mut status,
@@ -751,7 +780,93 @@ where
             ready_condition,
         ],
     );
-    Ok(Evaluation { status })
+    finish(status)
+}
+
+/// Failure here must not stop scaling, so it is reported instead of returned.
+async fn admit_traffic<A: ScalingAdapter + ?Sized>(
+    resource: &DatabaseAutoscaler,
+    adapter: &A,
+    observation: &Observation,
+    status: &DatabaseAutoscalerStatus,
+) -> Option<TrafficStatus> {
+    let retiring_from = status
+        .operation_journal
+        .iter()
+        .rfind(|op| !op.phase.is_terminal() && op.direction == ScalingDirection::ScaleDown)
+        .map(|op| op.desired_replicas);
+    match adapter
+        .admit_traffic(&observation.metric_target, retiring_from)
+        .await
+    {
+        Ok(traffic) => Some(traffic),
+        Err(error) => {
+            events::log(
+                resource,
+                Level::Error,
+                "traffic_error",
+                json!({"error": format!("{error:#}")}),
+            );
+            None
+        }
+    }
+}
+
+/// Returns true once the retiring replicas are idle and may be removed.
+async fn drain_before_removal<A: ScalingAdapter + ?Sized>(
+    resource: &DatabaseAutoscaler,
+    adapter: &A,
+    observation: &Observation,
+    request: &ScaleRequest,
+    status: &mut DatabaseAutoscalerStatus,
+    operation_index: usize,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    let entry = &mut status.operation_journal[operation_index];
+    let timeline = entry.timeline.get_or_insert_default();
+    let since = timeline
+        .drain_started_at
+        .as_deref()
+        .map(|value| parse_status_time(value, "drainStartedAt"))
+        .transpose()?;
+    let progress = adapter
+        .drain_traffic(request, &observation.metric_target, since)
+        .await?;
+    if progress.started {
+        timeline
+            .drain_started_at
+            .get_or_insert_with(|| now.to_rfc3339());
+    }
+    if progress.started && progress.blockers.is_empty() {
+        timeline.drained_at = Some(now.to_rfc3339());
+        return Ok(true);
+    }
+    let timeout = resource.spec.traffic_management.drain_timeout_seconds;
+    let blockers = progress.blockers.join(", ");
+    let timed_out = since.is_some_and(|t| now - t >= chrono::Duration::seconds(timeout.into()));
+    let (state, reason, message) = if timed_out {
+        entry.phase = ScalingOperationPhase::Cancelled;
+        entry.updated_at = now.to_rfc3339();
+        (
+            "False",
+            "DrainTimedOut",
+            format!("still busy after {timeout}s, returning replicas to service: {blockers}"),
+        )
+    } else {
+        ("True", "DrainingReplicas", blockers)
+    };
+    set_conditions(
+        status,
+        vec![condition(
+            "Scaling",
+            state,
+            reason,
+            &message,
+            resource.metadata.generation.unwrap_or_default(),
+            now,
+        )],
+    );
+    Ok(false)
 }
 
 async fn reconcile_active_operation<A: ScalingAdapter + ?Sized, M: MetricsProvider + ?Sized>(
@@ -802,6 +917,26 @@ async fn reconcile_active_operation<A: ScalingAdapter + ?Sized, M: MetricsProvid
     }
     if observation.configured_units == operation.desired_replicas {
         let expected = status.total_configured_replicas;
+        let timeline = status.operation_journal[operation_index]
+            .timeline
+            .get_or_insert_default();
+        timeline
+            .configuration_observed_at
+            .get_or_insert_with(|| now.to_rfc3339());
+        if observation.observed_units.map(i64::from) == expected
+            && (if observation.shards.is_empty() {
+                observation.healthy_units.map(i64::from) == expected
+            } else {
+                observation
+                    .shards
+                    .values()
+                    .all(|s| s.observed == s.configured && s.healthy == s.configured)
+            })
+        {
+            timeline
+                .pods_ready_at
+                .get_or_insert_with(|| now.to_rfc3339());
+        }
         let mut converged = !observation.operation_in_progress
             && observation.observed_units.map(i64::from) == expected
             && observation.healthy_units.map(i64::from) == expected;
@@ -1033,6 +1168,21 @@ async fn reconcile_active_operation<A: ScalingAdapter + ?Sized, M: MetricsProvid
         resource_version: observation.resource_version.clone(),
         reason: operation.reason.clone(),
     };
+    if operation.direction == ScalingDirection::ScaleDown
+        && resource.spec.traffic_management.enabled
+        && !drain_before_removal(
+            resource,
+            adapter,
+            observation,
+            &request,
+            status,
+            operation_index,
+            now,
+        )
+        .await?
+    {
+        return Ok(());
+    }
     // Inspect before mutation so an inventory error still prevents a patch.
     let warnings = assess_warnings(adapter, &request, &observation.metric_target).await?;
     let outcome = adapter.request_scale(&request).await?;
@@ -1041,7 +1191,7 @@ async fn reconcile_active_operation<A: ScalingAdapter + ?Sized, M: MetricsProvid
     if operation.direction == ScalingDirection::ScaleUp
         || matches!(outcome, ScaleRequestOutcome::Applied { .. })
     {
-        log_warnings(&warnings);
+        log_warnings(resource, &warnings);
         journal_entry.warnings = warnings;
     }
     journal_entry.updated_at = now.to_rfc3339();
@@ -1049,15 +1199,21 @@ async fn reconcile_active_operation<A: ScalingAdapter + ?Sized, M: MetricsProvid
         ScaleRequestOutcome::Applied { resource_version } => {
             journal_entry.phase = ScalingOperationPhase::Converging;
             journal_entry.accepted_resource_version = Some(resource_version.clone());
+            journal_entry.timeline.get_or_insert_default().requested_at = Some(now.to_rfc3339());
             status.last_scaling_request_time = Some(now.to_rfc3339());
-            println!(
-                "applied {:?} operation {}: current={}, desired={}, reason={}, patch_resource_version={}",
-                operation.direction,
-                operation.id,
-                operation.from_replicas,
-                operation.desired_replicas,
-                operation.reason,
-                resource_version
+            // Logged here because the patch stands even if the status write then fails.
+            events::log(
+                resource,
+                Level::Info,
+                "scale_request_accepted",
+                json!({
+                    "operationId": operation.id,
+                    "direction": operation.direction,
+                    "fromReplicas": operation.from_replicas,
+                    "desiredReplicas": operation.desired_replicas,
+                    "reason": operation.reason,
+                    "patchResourceVersion": resource_version,
+                }),
             );
             set_conditions(
                 status,
@@ -1086,13 +1242,6 @@ async fn reconcile_active_operation<A: ScalingAdapter + ?Sized, M: MetricsProvid
         }
         ScaleRequestOutcome::NoChange => {
             journal_entry.phase = ScalingOperationPhase::Succeeded;
-            println!(
-                "operation {} was a no-op: current={}, desired={}, reason={}",
-                operation.id,
-                observation.configured_units,
-                operation.desired_replicas,
-                operation.reason
-            );
             set_conditions(
                 status,
                 vec![condition(
@@ -1107,7 +1256,6 @@ async fn reconcile_active_operation<A: ScalingAdapter + ?Sized, M: MetricsProvid
         }
         ScaleRequestOutcome::DryRun => {
             journal_entry.phase = ScalingOperationPhase::Cancelled;
-            println!("operation {} cancelled by adapter dry-run", operation.id);
             set_conditions(
                 status,
                 vec![condition(
@@ -1122,7 +1270,6 @@ async fn reconcile_active_operation<A: ScalingAdapter + ?Sized, M: MetricsProvid
         }
         ScaleRequestOutcome::Blocked { reason } => {
             journal_entry.phase = ScalingOperationPhase::Failed;
-            eprintln!("operation {} blocked: {reason}", operation.id);
             set_conditions(
                 status,
                 vec![condition(
@@ -1134,6 +1281,16 @@ async fn reconcile_active_operation<A: ScalingAdapter + ?Sized, M: MetricsProvid
     Ok(())
 }
 
+fn failure_reason(error: &anyhow::Error) -> &'static str {
+    match error.downcast_ref::<MetricFailure>() {
+        Some(MetricFailure::Stale) => "MetricsStale",
+        Some(MetricFailure::Incomplete) => "MetricsIncomplete",
+        Some(MetricFailure::Unavailable) => "MetricsUnavailable",
+        Some(MetricFailure::Invalid) => "MetricsInvalid",
+        None => "ReconcileError",
+    }
+}
+
 fn validate_metric_freshness(
     metrics: &WorkloadMetrics,
     now: DateTime<Utc>,
@@ -1141,18 +1298,17 @@ fn validate_metric_freshness(
 ) -> Result<()> {
     let observed_at = parse_status_time(&metrics.observed_at, "metric timestamp")?;
     let age = now.signed_duration_since(observed_at);
-    anyhow::ensure!(
-        age <= chrono::Duration::seconds(i64::from(max_age_seconds)),
-        "metric sample is stale: observed at {}, maximum age is {} seconds",
-        metrics.observed_at,
-        max_age_seconds
-    );
-    anyhow::ensure!(
-        age >= chrono::Duration::seconds(-METRIC_FUTURE_TOLERANCE_SECONDS),
-        "metric sample timestamp {} is more than {} seconds in the future",
-        metrics.observed_at,
-        METRIC_FUTURE_TOLERANCE_SECONDS
-    );
+    if age > chrono::Duration::seconds(i64::from(max_age_seconds)) {
+        return Err(MetricFailure::Stale).with_context(|| {
+            format!(
+                "metric sample is stale: observed at {}, maximum age is {max_age_seconds} seconds",
+                metrics.observed_at
+            )
+        });
+    }
+    if age < chrono::Duration::seconds(-METRIC_FUTURE_TOLERANCE_SECONDS) {
+        return Err(MetricFailure::Invalid).with_context(|| format!("metric sample timestamp {} is more than {METRIC_FUTURE_TOLERANCE_SECONDS} seconds in the future",metrics.observed_at));
+    }
     Ok(())
 }
 
@@ -1190,14 +1346,9 @@ async fn assess_warnings<A: ScalingAdapter + ?Sized>(
     Ok(warnings.into_iter().map(autoscaler_warning).collect())
 }
 
-fn log_warnings(warnings: &[AutoscalerWarning]) {
+fn log_warnings(resource: &DatabaseAutoscaler, warnings: &[AutoscalerWarning]) {
     for warning in warnings {
-        eprintln!(
-            "scaling warning {}: {}; affected={}",
-            warning.code,
-            warning.message,
-            warning.affected_resources.join(", ")
-        );
+        events::log(resource, Level::Warn, "scaling_warning", json!(warning));
     }
 }
 
@@ -1245,6 +1396,8 @@ fn plan_operation(
         })
         .collect();
     status.operation_journal.push(ScalingOperation {
+        snapshot: None,
+        timeline: Some(Default::default()),
         changes,
         strategy: resource.spec.strategy(),
         target_uid: status.target_uid.clone(),
@@ -1278,6 +1431,7 @@ fn failure_status(
     status.observed_generation = Some(generation);
     clear_plan(&mut status);
     status.warnings.clear();
+    status.decision = Some(explain::failure(resource, reason, message, &status, now));
     set_conditions(
         &mut status,
         vec![
@@ -1331,6 +1485,7 @@ fn condition(
 #[cfg(test)]
 mod tests {
     mod shards;
+    mod traffic;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use async_trait::async_trait;
@@ -1469,6 +1624,7 @@ mod tests {
                 reconcile_interval_seconds: 15,
                 mode,
                 scale_down: Default::default(),
+                traffic_management: Default::default(),
                 scheduled_scaling: Default::default(),
             },
         );
@@ -1485,6 +1641,7 @@ mod tests {
             shards: Default::default(),
             target_uid: None,
             observation_only_reason: None,
+            convergence_blockers: Vec::new(),
             operation_in_progress: progressing,
             resource_version: "123".into(),
             metric_target: MetricTarget {

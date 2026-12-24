@@ -29,3 +29,16 @@ pub struct ReplicaMetrics {
     pub executing_queries: f64,
     pub observed_at: chrono::DateTime<chrono::Utc>,
 }
+
+/// Stable classification across providers. Preserve detailed context in the error chain.
+#[derive(Debug, thiserror::Error)]
+pub enum MetricFailure {
+    #[error("stale metric observation")]
+    Stale,
+    #[error("incomplete metric observation")]
+    Incomplete,
+    #[error("metric source unavailable")]
+    Unavailable,
+    #[error("invalid metric observation")]
+    Invalid,
+}

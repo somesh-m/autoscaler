@@ -1,3 +1,5 @@
+mod decision;
+pub use decision::*;
 mod scaling;
 pub use scaling::*;
 use std::{str::FromStr, time::Duration};
@@ -52,6 +54,8 @@ pub struct DatabaseAutoscalerSpec {
     pub mode: OperationMode,
     #[serde(default)]
     pub scale_down: ScaleDownSpec,
+    #[serde(default)]
+    pub traffic_management: TrafficSpec,
     #[serde(default)]
     pub scheduled_scaling: ScheduledScalingSpec,
 }
@@ -157,6 +161,8 @@ pub struct ScheduledScalingSpec {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DatabaseAutoscalerStatus {
+    pub decision: Option<ScalingDecision>,
+    pub traffic: Option<TrafficStatus>,
     pub scaling_strategy: Option<Strategy>,
     pub target_uid: Option<String>,
     #[serde(default)]
@@ -197,6 +203,9 @@ pub struct DatabaseAutoscalerStatus {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ScalingOperation {
+    /// Frozen at planning. Never reconstructed from a subsequent policy.
+    pub snapshot: Option<DecisionSnapshot>,
+    pub timeline: Option<OperationTimeline>,
     #[serde(default)]
     pub strategy: Strategy,
     #[serde(default)]
@@ -413,6 +422,7 @@ mod tests {
             reconcile_interval_seconds: 15,
             mode: OperationMode::Observe,
             scale_down: ScaleDownSpec::default(),
+            traffic_management: Default::default(),
             scheduled_scaling: Default::default(),
         }
     }

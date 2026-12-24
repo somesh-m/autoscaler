@@ -1,4 +1,5 @@
 pub mod metrics;
+mod traffic;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
@@ -11,9 +12,12 @@ use kube::{
 use metrics::{ClickHouseMetrics, TableInventory};
 use serde_json::{Value, json};
 
+use crate::crd::TrafficStatus;
+use chrono::{DateTime, Utc};
+
 use crate::adapter::{
-    ActuationMode, MetricTarget, Observation, PodIdentity, ScaleRequest, ScaleRequestOutcome,
-    ScalingAdapter, ScalingWarning,
+    ActuationMode, DrainProgress, MetricTarget, Observation, PodIdentity, ScaleRequest,
+    ScaleRequestOutcome, ScalingAdapter, ScalingWarning,
 };
 
 pub struct ClickHouseAdapter {
@@ -109,19 +113,25 @@ impl ClickHouseAdapter {
     }
 
     fn validate_operator_status(cluster: &DynamicObject, configured_units: u32) -> Result<()> {
-        let generation = cluster
-            .metadata
-            .generation
-            .context("ClickHouseCluster metadata.generation is missing")?;
+        let pending = Self::pending_conditions(cluster, configured_units);
         ensure!(
-            cluster.data["status"]["observedGeneration"].as_i64() == Some(generation),
-            "ClickHouse operator has not observed the current generation"
+            pending.is_empty(),
+            "ClickHouse synchronization pending: {}",
+            pending.join(", ")
         );
-        ensure!(
-            cluster.data["status"]["readyReplicas"].as_u64() == Some(u64::from(configured_units)),
-            "not all configured ClickHouse replicas are ready"
-        );
+        Ok(())
+    }
 
+    fn pending_conditions(cluster: &DynamicObject, expected: u32) -> Vec<String> {
+        let mut pending = Vec::new();
+        if cluster.metadata.generation.is_none()
+            || cluster.data["status"]["observedGeneration"].as_i64() != cluster.metadata.generation
+        {
+            pending.push("GenerationPending".into());
+        }
+        if cluster.data["status"]["readyReplicas"].as_u64() != Some(u64::from(expected)) {
+            pending.push("ReadyReplicasPending".into());
+        }
         for required in [
             "Healthy",
             "Ready",
@@ -135,12 +145,15 @@ impl ClickHouseAdapter {
             {
                 continue;
             }
-            ensure!(
-                Self::current_condition(cluster, required),
-                "ClickHouse condition {required} is not True for generation {generation}"
-            );
+            if !Self::current_condition(cluster, required) {
+                pending.push(match required {
+                    "ConfigurationInSync" => "ConfigurationPending".into(),
+                    "SchemaInSync" => "SchemaPending".into(),
+                    check => format!("{check}Pending"),
+                });
+            }
         }
-        Ok(())
+        pending
     }
 
     fn scale_patch(request: &ScaleRequest) -> Value {
@@ -253,6 +266,7 @@ impl ClickHouseAdapter {
                 targets.insert(
                     name.clone(),
                     PodIdentity {
+                        uid: pod.metadata.uid.clone(),
                         ip,
                         started_at,
                         labels: labels.clone(),
@@ -261,9 +275,14 @@ impl ClickHouseAdapter {
             }
         }
         let ready = u32::try_from(targets.len()).context("ready pod count exceeds u32")?;
-        let operation_in_progress = observed != expected
-            || ready != expected
-            || Self::validate_operator_status(cluster, expected).is_err();
+        let mut convergence_blockers = Self::pending_conditions(cluster, expected);
+        if observed != expected {
+            convergence_blockers.push("ReplicaCountPending".into());
+        }
+        if ready != expected {
+            convergence_blockers.push("PodsNotReady".into());
+        }
+        let operation_in_progress = !convergence_blockers.is_empty();
         Ok(Observation {
             configured_units,
             observed_units: Some(observed),
@@ -272,6 +291,7 @@ impl ClickHouseAdapter {
             target_uid: cluster.metadata.uid.clone(),
             observation_only_reason: None,
             operation_in_progress,
+            convergence_blockers,
             resource_version: cluster
                 .metadata
                 .resource_version
@@ -477,6 +497,27 @@ impl ScalingAdapter for ClickHouseAdapter {
             .context("patched ClickHouseCluster response omitted metadata.resourceVersion")?;
 
         Ok(ScaleRequestOutcome::Applied { resource_version })
+    }
+
+    async fn admit_traffic(
+        &self,
+        target: &MetricTarget,
+        retiring_from: Option<u32>,
+    ) -> Result<TrafficStatus> {
+        self.admit(target, retiring_from).await
+    }
+
+    async fn drain_traffic(
+        &self,
+        request: &ScaleRequest,
+        target: &MetricTarget,
+        since: Option<DateTime<Utc>>,
+    ) -> Result<DrainProgress> {
+        self.drain(request, target, since).await
+    }
+
+    async fn undrain_traffic(&self, target: &MetricTarget) -> Result<()> {
+        self.undrain(target).await
     }
 }
 
@@ -702,6 +743,23 @@ mod tests {
             condition["observedGeneration"] = json!(3);
             assert!(pending(&cluster), "{name}");
         }
+    }
+
+    #[test]
+    fn ready_pods_can_still_be_waiting_for_schema_and_configuration() {
+        let mut cluster = healthy_cluster(2);
+        for c in cluster.data["status"]["conditions"].as_array_mut().unwrap() {
+            if c["type"] == "SchemaInSync" || c["type"] == "ConfigurationInSync" {
+                c["status"] = json!("False");
+            }
+        }
+        let observed = ClickHouseAdapter::observation(&cluster, &[pod(0), pod(1)], "lab").unwrap();
+        assert_eq!(observed.healthy_units, Some(2));
+        assert!(observed.operation_in_progress);
+        assert_eq!(
+            observed.convergence_blockers,
+            ["ConfigurationPending", "SchemaPending"]
+        );
     }
 
     #[test]

@@ -262,6 +262,7 @@ mod tests {
                 shards: Default::default(),
                 target_uid: None,
                 observation_only_reason: None,
+                convergence_blockers: Vec::new(),
                 operation_in_progress: false,
                 resource_version: "123".into(),
                 metric_target: MetricTarget {
@@ -324,6 +325,7 @@ mod tests {
                 shards: Default::default(),
                 target_uid: None,
                 observation_only_reason: None,
+                convergence_blockers: Vec::new(),
                 operation_in_progress: false,
                 resource_version: "123".into(),
                 metric_target: MetricTarget {
@@ -358,6 +360,7 @@ mod tests {
                 shards: Default::default(),
                 target_uid: None,
                 observation_only_reason: None,
+                convergence_blockers: Vec::new(),
                 operation_in_progress: false,
                 resource_version: format!("rv-{current}"),
                 metric_target: MetricTarget {

@@ -294,6 +294,25 @@ spec:
                 - kind
                 - name
                 type: object
+              trafficManagement:
+                default:
+                  drainTimeoutSeconds: 300
+                  enabled: false
+                description: |-
+                  Label Pods with `autoscaling.example.io/traffic` so that a Service selecting
+                  `enabled` reaches only replicas that have caught up. Only acts in Apply mode.
+                properties:
+                  drainTimeoutSeconds:
+                    default: 300
+                    description: A replica still busy after this returns to service and the reduction is cancelled.
+                    format: int32
+                    maximum: 86400.0
+                    minimum: 30.0
+                    type: integer
+                  enabled:
+                    default: false
+                    type: boolean
+                type: object
               workloadAnalysis:
                 default:
                   dominantWorkloadThresholdPercent: 70
@@ -368,6 +387,109 @@ spec:
                 format: int32
                 nullable: true
                 type: integer
+              decision:
+                nullable: true
+                properties:
+                  action:
+                    enum:
+                    - Hold
+                    - ScaleUp
+                    - ScaleDown
+                    - Wait
+                    - Error
+                    type: string
+                  blockers:
+                    items:
+                      type: string
+                    type: array
+                  message:
+                    type: string
+                  operationId:
+                    nullable: true
+                    type: string
+                  policy:
+                    description: Effective settings when the decision was made, including absolute timer deadlines.
+                    nullable: true
+                    properties:
+                      maxMetricAgeSeconds:
+                        format: int64
+                        type: integer
+                      maxReplicas:
+                        format: int64
+                        type: integer
+                      minReplicas:
+                        format: int64
+                        type: integer
+                      scaleDownCooldownSeconds:
+                        format: int64
+                        type: integer
+                      scaleDownCooldownUntil:
+                        nullable: true
+                        type: string
+                      scaleDownEnabled:
+                        type: boolean
+                      scaleDownMaxStep:
+                        format: int64
+                        type: integer
+                      scaleDownStabilizationSeconds:
+                        format: int64
+                        type: integer
+                      scaleDownThresholdMillicores:
+                        format: double
+                        type: number
+                      scaleUpCooldownSeconds:
+                        format: int64
+                        type: integer
+                      scaleUpCooldownUntil:
+                        nullable: true
+                        type: string
+                      scaleUpMaxStep:
+                        format: int64
+                        nullable: true
+                        type: integer
+                      scaleUpStabilizationSeconds:
+                        format: int64
+                        type: integer
+                      scaleUpThresholdMillicores:
+                        format: double
+                        type: number
+                      scheduledFloor:
+                        format: int64
+                        nullable: true
+                        type: integer
+                      targetMillicores:
+                        format: double
+                        type: number
+                      workloadEnforced:
+                        type: boolean
+                    required:
+                    - maxMetricAgeSeconds
+                    - maxReplicas
+                    - minReplicas
+                    - scaleDownCooldownSeconds
+                    - scaleDownEnabled
+                    - scaleDownMaxStep
+                    - scaleDownStabilizationSeconds
+                    - scaleDownThresholdMillicores
+                    - scaleUpCooldownSeconds
+                    - scaleUpStabilizationSeconds
+                    - scaleUpThresholdMillicores
+                    - targetMillicores
+                    - workloadEnforced
+                    type: object
+                  reason:
+                    type: string
+                  triggeringShards:
+                    items:
+                      type: string
+                    type: array
+                required:
+                - action
+                - blockers
+                - message
+                - reason
+                - triggeringShards
+                type: object
               healthyReplicas:
                 format: int32
                 nullable: true
@@ -450,6 +572,155 @@ spec:
                       type: integer
                     reason:
                       type: string
+                    snapshot:
+                      description: Frozen at planning. Never reconstructed from a subsequent policy.
+                      nullable: true
+                      properties:
+                        policy:
+                          description: Effective settings when the decision was made, including absolute timer deadlines.
+                          properties:
+                            maxMetricAgeSeconds:
+                              format: int64
+                              type: integer
+                            maxReplicas:
+                              format: int64
+                              type: integer
+                            minReplicas:
+                              format: int64
+                              type: integer
+                            scaleDownCooldownSeconds:
+                              format: int64
+                              type: integer
+                            scaleDownCooldownUntil:
+                              nullable: true
+                              type: string
+                            scaleDownEnabled:
+                              type: boolean
+                            scaleDownMaxStep:
+                              format: int64
+                              type: integer
+                            scaleDownStabilizationSeconds:
+                              format: int64
+                              type: integer
+                            scaleDownThresholdMillicores:
+                              format: double
+                              type: number
+                            scaleUpCooldownSeconds:
+                              format: int64
+                              type: integer
+                            scaleUpCooldownUntil:
+                              nullable: true
+                              type: string
+                            scaleUpMaxStep:
+                              format: int64
+                              nullable: true
+                              type: integer
+                            scaleUpStabilizationSeconds:
+                              format: int64
+                              type: integer
+                            scaleUpThresholdMillicores:
+                              format: double
+                              type: number
+                            scheduledFloor:
+                              format: int64
+                              nullable: true
+                              type: integer
+                            targetMillicores:
+                              format: double
+                              type: number
+                            workloadEnforced:
+                              type: boolean
+                          required:
+                          - maxMetricAgeSeconds
+                          - maxReplicas
+                          - minReplicas
+                          - scaleDownCooldownSeconds
+                          - scaleDownEnabled
+                          - scaleDownMaxStep
+                          - scaleDownStabilizationSeconds
+                          - scaleDownThresholdMillicores
+                          - scaleUpCooldownSeconds
+                          - scaleUpStabilizationSeconds
+                          - scaleUpThresholdMillicores
+                          - targetMillicores
+                          - workloadEnforced
+                          type: object
+                        shards:
+                          items:
+                            properties:
+                              averageCpuMillicores:
+                                format: double
+                                type: number
+                              blockers:
+                                items:
+                                  type: string
+                                type: array
+                              demandSince:
+                                nullable: true
+                                type: string
+                              eligibility:
+                                enum:
+                                - Eligible
+                                - Ineligible
+                                - Unknown
+                                - null
+                                nullable: true
+                                type: string
+                              localPlannedReplicas:
+                                description: Per-shard result before applying the topology strategy.
+                                format: int64
+                                type: integer
+                              observedAt:
+                                type: string
+                              rawCpuReplicas:
+                                format: int64
+                                type: integer
+                              recommendedReplicas:
+                                format: int64
+                                type: integer
+                              shardId:
+                                type: string
+                              stabilizationElapsedSeconds:
+                                format: int64
+                                nullable: true
+                                type: integer
+                              stabilizationRemainingSeconds:
+                                format: int64
+                                nullable: true
+                                type: integer
+                              stabilizationUntil:
+                                nullable: true
+                                type: string
+                              totalCpuMillicores:
+                                format: double
+                                type: number
+                              trigger:
+                                type: string
+                              utilizationPercent:
+                                format: double
+                                type: number
+                            required:
+                            - averageCpuMillicores
+                            - blockers
+                            - localPlannedReplicas
+                            - observedAt
+                            - rawCpuReplicas
+                            - recommendedReplicas
+                            - shardId
+                            - totalCpuMillicores
+                            - trigger
+                            - utilizationPercent
+                            type: object
+                          type: array
+                        triggeringShards:
+                          items:
+                            type: string
+                          type: array
+                      required:
+                      - policy
+                      - shards
+                      - triggeringShards
+                      type: object
                     strategy:
                       default: Symmetric
                       enum:
@@ -459,6 +730,37 @@ spec:
                     targetUid:
                       nullable: true
                       type: string
+                    timeline:
+                      nullable: true
+                      properties:
+                        configurationObservedAt:
+                          nullable: true
+                          type: string
+                        convergedAt:
+                          nullable: true
+                          type: string
+                        drainStartedAt:
+                          nullable: true
+                          type: string
+                        drainedAt:
+                          nullable: true
+                          type: string
+                        finishedAt:
+                          nullable: true
+                          type: string
+                        outcomeMessage:
+                          nullable: true
+                          type: string
+                        outcomeReason:
+                          nullable: true
+                          type: string
+                        podsReadyAt:
+                          nullable: true
+                          type: string
+                        requestedAt:
+                          nullable: true
+                          type: string
+                      type: object
                     updatedAt:
                       type: string
                     warnings:
@@ -518,6 +820,72 @@ spec:
                       items:
                         type: string
                       type: array
+                    evidence:
+                      nullable: true
+                      properties:
+                        averageCpuMillicores:
+                          format: double
+                          type: number
+                        blockers:
+                          items:
+                            type: string
+                          type: array
+                        demandSince:
+                          nullable: true
+                          type: string
+                        eligibility:
+                          enum:
+                          - Eligible
+                          - Ineligible
+                          - Unknown
+                          - null
+                          nullable: true
+                          type: string
+                        localPlannedReplicas:
+                          description: Per-shard result before applying the topology strategy.
+                          format: int64
+                          type: integer
+                        observedAt:
+                          type: string
+                        rawCpuReplicas:
+                          format: int64
+                          type: integer
+                        recommendedReplicas:
+                          format: int64
+                          type: integer
+                        shardId:
+                          type: string
+                        stabilizationElapsedSeconds:
+                          format: int64
+                          nullable: true
+                          type: integer
+                        stabilizationRemainingSeconds:
+                          format: int64
+                          nullable: true
+                          type: integer
+                        stabilizationUntil:
+                          nullable: true
+                          type: string
+                        totalCpuMillicores:
+                          format: double
+                          type: number
+                        trigger:
+                          type: string
+                        utilizationPercent:
+                          format: double
+                          type: number
+                      required:
+                      - averageCpuMillicores
+                      - blockers
+                      - localPlannedReplicas
+                      - observedAt
+                      - rawCpuReplicas
+                      - recommendedReplicas
+                      - shardId
+                      - totalCpuMillicores
+                      - trigger
+                      - utilizationPercent
+                      type: object
                     healthyReplicas:
                       format: int32
                       type: integer
@@ -647,6 +1015,35 @@ spec:
                 format: int64
                 nullable: true
                 type: integer
+              traffic:
+                nullable: true
+                properties:
+                  draining:
+                    items:
+                      type: string
+                    type: array
+                  enabled:
+                    items:
+                      type: string
+                    type: array
+                  waiting:
+                    description: Ready Pods that receive no Service traffic yet.
+                    items:
+                      properties:
+                        pod:
+                          type: string
+                        reason:
+                          type: string
+                      required:
+                      - pod
+                      - reason
+                      type: object
+                    type: array
+                required:
+                - draining
+                - enabled
+                - waiting
+                type: object
               warnings:
                 default: []
                 items:

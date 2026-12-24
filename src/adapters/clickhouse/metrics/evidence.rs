@@ -35,8 +35,8 @@ const WORK: &[&str] = &[
     "up", COLLECTOR, SUCCESS, END, WIDTH, CPU, COVERAGE, COMPLETED, BUCKET, MAPPING, RESOLVED,
 ];
 
-type Inventory = BTreeMap<String, TableInventory>;
-type Sources = BTreeMap<String, Vec<Series>>;
+pub(super) type Inventory = BTreeMap<String, TableInventory>;
+pub(super) type Sources = BTreeMap<String, Vec<Series>>;
 
 impl ClickHouseMetrics {
     async fn sources(
@@ -57,6 +57,11 @@ impl ClickHouseMetrics {
                 .push(row);
         }
         Ok(sources)
+    }
+
+    pub(super) async fn replica_sources(&self, target: &MetricTarget, age: u32) -> Result<Sources> {
+        self.sources(target, HEALTH, age, r#",collector=~"replicas|""#)
+            .await
     }
 
     pub(super) async fn evidence(
@@ -82,13 +87,8 @@ impl ClickHouseMetrics {
             self.table_inventory(target),
             async {
                 if check {
-                    self.sources(
-                        target,
-                        HEALTH,
-                        spec.metrics.replication.max_age_seconds,
-                        r#",collector=~"replicas|""#,
-                    )
-                    .await
+                    self.replica_sources(target, spec.metrics.replication.max_age_seconds)
+                        .await
                 } else {
                     Ok(Sources::new())
                 }
@@ -198,6 +198,96 @@ fn healthy(
     Ok(())
 }
 
+/// One replica's replication gauges from a single healthy scrape.
+pub(super) struct ReplicaValues<'a> {
+    pod: &'a str,
+    tables: BTreeSet<(&'a str, &'a str)>,
+    values: BTreeMap<((&'a str, &'a str), &'a str), f64>,
+}
+
+impl ReplicaValues<'_> {
+    fn check(&self, limits: &ReplicationSpec, replicas: Option<usize>) -> Result<()> {
+        let pod = self.pod;
+        for &key in &self.tables {
+            let get = |n| {
+                self.values
+                    .get(&(key, n))
+                    .copied()
+                    .with_context(|| format!("missing {n} on {pod}"))
+            };
+            let (active, total) = (get(ACTIVE_REPLICAS)?, get(TOTAL)?);
+            ensure!(
+                get(READONLY)? == 0.
+                    && get(EXPIRED)? == 0.
+                    && replicas.is_none_or(|n| active == n as f64 && total == n as f64)
+                    && get(DELAY)? <= limits.max_delay_seconds.into()
+                    && get(QUEUE)? <= limits.max_queue_size.into()
+                    && get(INSERTS)? <= limits.max_inserts_in_queue.into(),
+                "replication unhealthy for {}.{} on {pod}",
+                key.0,
+                key.1
+            );
+        }
+        Ok(())
+    }
+
+    /// Peers may be down or joining. A queued insert is data this replica lacks, and
+    /// a small table can be entirely missing while still under the policy's limit.
+    pub(super) fn check_caught_up(&self, limits: &ReplicationSpec) -> Result<()> {
+        self.check(
+            &ReplicationSpec {
+                max_inserts_in_queue: 0,
+                ..limits.clone()
+            },
+            None,
+        )
+    }
+}
+
+pub(super) fn replica_values<'a>(
+    target: &MetricTarget,
+    pod: &'a str,
+    inventory: &'a Inventory,
+    source: &'a Sources,
+    max_age: u32,
+    now: f64,
+) -> Result<ReplicaValues<'a>> {
+    let rows = source.get(pod).context("missing replica metrics")?;
+    let t = scrapes(rows)?.last().context("missing scrape")?.timestamp;
+    healthy(rows, t, "replicas", &target.pods[pod], now, max_age)
+        .with_context(|| format!("replication health on {pod}"))?;
+    let tables = inventory[pod]
+        .tables
+        .iter()
+        .filter(|tbl| tbl.engine.starts_with("Replicated"))
+        .map(|tbl| (tbl.database.as_str(), tbl.table.as_str()))
+        .collect::<BTreeSet<_>>();
+    ensure!(
+        one(rows, t, ROWS, Some("replicas"))? == tables.len() as f64,
+        "replica inventory mismatch for {pod}"
+    );
+    let mut values = BTreeMap::new();
+    for r in rows {
+        let name = label(r, "__name__")?;
+        if [COLLECTOR, SUCCESS, ROWS, "up"].contains(&name) {
+            continue;
+        }
+        let Some(v) = at(r, t) else {
+            continue;
+        };
+        let key = (label(r, "database")?, label(r, "table")?);
+        ensure!(
+            tables.contains(&key) && v >= 0. && values.insert((key, name), v).is_none(),
+            "unexpected or duplicate replication sample"
+        );
+    }
+    Ok(ReplicaValues {
+        pod,
+        tables,
+        values,
+    })
+}
+
 fn check_replication(
     target: &MetricTarget,
     pods: &[&str],
@@ -208,66 +298,12 @@ fn check_replication(
 ) -> Result<()> {
     let mut reference = None;
     for &pod in pods {
-        let rows = source.get(pod).context("missing replica metrics")?;
-        let t = scrapes(rows)?.last().context("missing scrape")?.timestamp;
-        healthy(
-            rows,
-            t,
-            "replicas",
-            &target.pods[pod],
-            now,
-            limits.max_age_seconds,
-        )
-        .with_context(|| format!("replication health on {pod}"))?;
-        let expected = inventory[pod]
-            .tables
-            .iter()
-            .filter(|tbl| tbl.engine.starts_with("Replicated"))
-            .map(|tbl| (tbl.database.as_str(), tbl.table.as_str()))
-            .collect::<BTreeSet<_>>();
+        let found = replica_values(target, pod, inventory, source, limits.max_age_seconds, now)?;
         ensure!(
-            reference.get_or_insert_with(|| expected.clone()) == &expected,
+            reference.get_or_insert_with(|| found.tables.clone()) == &found.tables,
             "replicated table sets differ within shard"
         );
-        ensure!(
-            one(rows, t, ROWS, Some("replicas"))? == expected.len() as f64,
-            "replica inventory mismatch for {pod}"
-        );
-        let mut values = BTreeMap::new();
-        for r in rows {
-            let name = label(r, "__name__")?;
-            if [COLLECTOR, SUCCESS, ROWS, "up"].contains(&name) {
-                continue;
-            }
-            let Some(v) = at(r, t) else {
-                continue;
-            };
-            let key = (label(r, "database")?, label(r, "table")?);
-            ensure!(
-                expected.contains(&key) && v >= 0. && values.insert((key, name), v).is_none(),
-                "unexpected or duplicate replication sample"
-            );
-        }
-        for key in expected {
-            let get = |n| {
-                values
-                    .get(&(key, n))
-                    .copied()
-                    .with_context(|| format!("missing {n} on {pod}"))
-            };
-            ensure!(
-                get(READONLY)? == 0.
-                    && get(EXPIRED)? == 0.
-                    && get(ACTIVE_REPLICAS)? == pods.len() as f64
-                    && get(TOTAL)? == pods.len() as f64
-                    && get(DELAY)? <= limits.max_delay_seconds.into()
-                    && get(QUEUE)? <= limits.max_queue_size.into()
-                    && get(INSERTS)? <= limits.max_inserts_in_queue.into(),
-                "replication unhealthy for {}.{} on {pod}",
-                key.0,
-                key.1
-            );
-        }
+        found.check(limits, Some(pods.len()))?;
     }
     Ok(())
 }
@@ -651,6 +687,7 @@ mod tests {
             pods: BTreeMap::from([(
                 "p".into(),
                 PodIdentity {
+                    uid: None,
                     ip: "10.0.0.1".into(),
                     started_at: 1,
                     labels: Default::default(),
@@ -848,6 +885,24 @@ mod tests {
         let mut limits = spec.metrics.replication;
         check(&data, &limits, 205.).unwrap();
         assert!(check(&data, &limits, 300.).is_err());
+        // Within the policy limits, yet one queued insert is still missing locally.
+        let caught_up = |s: &Sources| {
+            replica_values(&target, "p", &inventory, s, 60, 205.)
+                .and_then(|v| v.check_caught_up(&limits))
+        };
+        assert!(caught_up(&data).is_err());
+        let mut fetched = data.clone();
+        for r in fetched.get_mut("p").unwrap() {
+            if r.metric["__name__"] == INSERTS {
+                r.values[0].value = 0.;
+            }
+            // Another replica is joining, which must not hold this one back.
+            if r.metric["__name__"] == TOTAL {
+                r.values[0].value = 2.;
+            }
+        }
+        caught_up(&fetched).unwrap();
+        assert!(check(&fetched, &limits, 205.).is_err());
         limits.max_delay_seconds = 9;
         assert!(check(&data, &limits, 205.).is_err());
         limits.max_delay_seconds = 10;

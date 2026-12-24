@@ -1,8 +1,11 @@
 //! Pure per-shard demand calculation and topology planning. No API calls.
 use crate::{
     adapter::Observation,
-    crd::{AnalysisMode, DatabaseAutoscaler, Eligibility, ShardStatus, Strategy},
-    metrics::{ReplicaMetrics, WorkloadMetrics},
+    crd::{
+        AnalysisMode, DatabaseAutoscaler, DecisionPolicy, Eligibility, ShardEvidence, ShardStatus,
+        Strategy,
+    },
+    metrics::{MetricFailure, ReplicaMetrics, WorkloadMetrics},
     policy::ScalingPolicy,
 };
 use anyhow::{Context, Result, ensure};
@@ -11,6 +14,43 @@ use std::collections::{BTreeMap, BTreeSet};
 
 fn instant(value: &str) -> Result<DateTime<Utc>> {
     Ok(DateTime::parse_from_rfc3339(value)?.with_timezone(&Utc))
+}
+
+pub(crate) fn decision_policy(
+    resource: &DatabaseAutoscaler,
+    last_request: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<DecisionPolicy> {
+    let spec = &resource.spec;
+    let cpu = &spec.metrics.cpu;
+    let last = last_request.map(instant).transpose()?;
+    let deadline = |seconds: u32| {
+        last.and_then(|t| t.checked_add_signed(Duration::seconds(seconds.into())))
+            .map(|t| t.to_rfc3339())
+    };
+    Ok(DecisionPolicy {
+        target_millicores: cpu.target_millicores,
+        scale_up_threshold_millicores: cpu.target_millicores
+            * f64::from(cpu.scale_up_threshold_percent)
+            / 100.,
+        scale_down_threshold_millicores: cpu.target_millicores
+            * f64::from(cpu.scale_down_threshold_percent)
+            / 100.,
+        min_replicas: spec.min_replicas.into(),
+        max_replicas: spec.max_replicas.into(),
+        scheduled_floor: spec.active_scheduled_replicas(now)?.map(i64::from),
+        scale_down_enabled: spec.scale_down.enabled,
+        scale_up_max_step: spec.scale_up.max_step.map(i64::from),
+        scale_down_max_step: 1,
+        scale_up_cooldown_seconds: spec.scale_up.cooldown_seconds.into(),
+        scale_down_cooldown_seconds: spec.scale_down.cooldown_seconds.into(),
+        scale_up_cooldown_until: deadline(spec.scale_up.cooldown_seconds),
+        scale_down_cooldown_until: deadline(spec.scale_down.cooldown_seconds),
+        scale_up_stabilization_seconds: spec.scale_up.stabilization_window_seconds.into(),
+        scale_down_stabilization_seconds: spec.scale_down.stabilization_window_seconds.into(),
+        workload_enforced: spec.workload_analysis.mode == AnalysisMode::Enforce,
+        max_metric_age_seconds: cpu.max_age_seconds.into(),
+    })
 }
 
 pub fn plan(
@@ -22,9 +62,17 @@ pub fn plan(
     let spec = &resource.spec;
     spec.validate()?;
     let cpu = &spec.metrics.cpu;
-    let floor = spec
-        .active_scheduled_replicas(now)?
-        .unwrap_or(spec.min_replicas);
+    let settings = decision_policy(
+        resource,
+        resource
+            .status
+            .as_ref()
+            .and_then(|s| s.last_scaling_request_time.as_deref()),
+        now,
+    )?;
+    let floor = settings
+        .scheduled_floor
+        .map_or(spec.min_replicas, |n| n as u32);
     let policy = ScalingPolicy {
         min_units: spec.min_replicas,
         max_units: spec.max_replicas,
@@ -48,11 +96,11 @@ pub fn plan(
         !observation.shards.is_empty() && !observation.operation_in_progress,
         "unstable or missing topology"
     );
-    ensure!(
-        sample.replicas.len() == sample.sampled_units as usize
-            && sample.replicas.len() == observation.metric_target.pods.len(),
-        "incomplete pod metrics"
-    );
+    if sample.replicas.len() != sample.sampled_units as usize
+        || sample.replicas.len() != observation.metric_target.pods.len()
+    {
+        return Err(MetricFailure::Incomplete).context("incomplete pod metrics");
+    }
     for r in &sample.replicas {
         ensure!(
             observation.metric_target.pods.contains_key(&r.pod)
@@ -62,14 +110,17 @@ pub fn plan(
             "unexpected or duplicate replica {}",
             r.pod
         );
-        ensure!(
-            r.cpu_millis.is_finite()
-                && r.cpu_millis >= 0.
-                && r.observed_at <= now + Duration::seconds(1)
-                && now - r.observed_at <= Duration::seconds(cpu.max_age_seconds.into()),
-            "invalid or stale replica CPU for {}",
-            r.pod
-        );
+        if now - r.observed_at > Duration::seconds(cpu.max_age_seconds.into()) {
+            return Err(MetricFailure::Stale)
+                .with_context(|| format!("stale replica CPU for {}", r.pod));
+        }
+        if !r.cpu_millis.is_finite()
+            || r.cpu_millis < 0.
+            || r.observed_at > now + Duration::seconds(1)
+        {
+            return Err(MetricFailure::Invalid)
+                .with_context(|| format!("invalid replica CPU for {}", r.pod));
+        }
         by_shard.entry(&r.shard).or_default().push(r);
     }
     let mut rows = Vec::new();
@@ -95,8 +146,12 @@ pub fn plan(
         } else {
             0.
         };
-        let raw = policy.desired_units(total)?;
-        let recommended = raw.max(floor);
+        let raw = policy.raw_units(total)?;
+        let recommended = raw.clamp(spec.min_replicas, spec.max_replicas).max(floor);
+        let mut blockers = Vec::<&str>::new();
+        let mut until = None;
+        let mut elapsed = None;
+        let mut remaining = None;
         let mut planned = recommended;
         let mut reason = "CpuDemand";
         let mut diagnostics = Vec::new();
@@ -125,7 +180,18 @@ pub fn plan(
         let replication_issue = sample.replication_issues.get(id).cloned();
         let mut since = None;
         if recommended == current {
-            reason = "AtTarget";
+            reason = if raw > current && current == spec.max_replicas {
+                "MaxReplicasReached"
+            } else if raw < current && current == spec.min_replicas {
+                "MinReplicasReached"
+            } else if raw < current && current == floor {
+                "ScheduledCapacityRequired"
+            } else {
+                "AtTarget"
+            };
+            if reason != "AtTarget" {
+                blockers.push(reason);
+            }
         } else {
             let up = recommended > current;
             let (cooldown, stabilization) = if up {
@@ -139,30 +205,30 @@ pub fn plan(
                     spec.scale_down.stabilization_window_seconds,
                 )
             };
-            let hold = if !up && !spec.scale_down.enabled {
-                Some("ScaleDownDisabled")
-            } else if !up && replication_issue.is_some() {
-                Some("ReplicationUnhealthy")
-            } else if up
-                && mean < cpu.target_millicores * f64::from(cpu.scale_up_threshold_percent) / 100.
-                || !up
-                    && mean
-                        > cpu.target_millicores * f64::from(cpu.scale_down_threshold_percent) / 100.
+            // Collect all applicable gates in their existing order of precedence.
+            if !up && !spec.scale_down.enabled {
+                blockers.push("ScaleDownDisabled");
+            }
+            if !up && replication_issue.is_some() {
+                blockers.push("ReplicationUnhealthy");
+            }
+            if (up && mean < settings.scale_up_threshold_millicores)
+                || (!up && mean > settings.scale_down_threshold_millicores)
             {
-                Some("CpuWithinTolerance")
-            } else if up
-                && spec.workload_analysis.mode == AnalysisMode::Enforce
+                blockers.push("CpuWithinTolerance");
+            }
+            if up
+                && settings.workload_enforced
                 && !analysis
                     .as_ref()
                     .is_some_and(|a| a.eligibility == Eligibility::Eligible)
             {
-                Some("WorkloadNotEligible")
-            } else if last_request.is_some_and(|t| now - t < Duration::seconds(cooldown.into())) {
-                Some("Cooldown")
-            } else {
-                None
-            };
-            if let Some(block) = hold {
+                blockers.push("WorkloadNotEligible");
+            }
+            if last_request.is_some_and(|t| now - t < Duration::seconds(cooldown.into())) {
+                blockers.push("Cooldown");
+            }
+            if let Some(&block) = blockers.first() {
                 planned = current;
                 reason = block;
             } else if stabilization > 0 {
@@ -194,6 +260,16 @@ pub fn plan(
                     }
                 }
                 since = Some(start.to_rfc3339());
+                let deadline = start + Duration::seconds(stabilization.into());
+                until = Some(deadline.to_rfc3339());
+                elapsed = Some((measured - start).num_seconds());
+                remaining = Some(
+                    (deadline - measured)
+                        .num_milliseconds()
+                        .max(0)
+                        .saturating_add(999)
+                        / 1000,
+                );
                 if measured - start < Duration::seconds(stabilization.into()) {
                     planned = current;
                     reason = if up {
@@ -201,6 +277,7 @@ pub fn plan(
                     } else {
                         "ScaleDownStabilizing"
                     };
+                    blockers.push(reason);
                 }
             }
         }
@@ -208,6 +285,9 @@ pub fn plan(
         if floor > current && planned <= floor {
             planned = floor;
             reason = "CapacityFloor";
+            if recommended == floor {
+                blockers.clear();
+            }
         }
         let bounded = planned.clamp(
             current.saturating_sub(1),
@@ -221,11 +301,47 @@ pub fn plan(
         // A larger reduction would violate the one-replica safety limit.
         let bounded = if bounded > spec.max_replicas && bounded < current {
             reason = "OutsideReplicaBounds";
+            blockers.push(reason);
             current
         } else {
             bounded
         };
+        let trigger = if bounded > current && floor > current && bounded <= floor {
+            if floor > spec.min_replicas {
+                "ScheduledCapacityRequired"
+            } else {
+                "BelowMinimumReplicas"
+            }
+        } else if bounded > current {
+            "CpuThresholdExceeded"
+        } else if bounded < current {
+            if current > spec.max_replicas {
+                "AboveMaximumReplicas"
+            } else {
+                "SustainedLowCpu"
+            }
+        } else {
+            reason
+        };
+        let evidence = ShardEvidence {
+            shard_id: id.clone(),
+            observed_at: measured.to_rfc3339(),
+            total_cpu_millicores: total,
+            average_cpu_millicores: mean,
+            utilization_percent: mean / cpu.target_millicores * 100.,
+            raw_cpu_replicas: raw.into(),
+            recommended_replicas: recommended.into(),
+            local_planned_replicas: bounded.into(),
+            trigger: trigger.into(),
+            blockers: blockers.into_iter().map(String::from).collect(),
+            eligibility: analysis.as_ref().map(|a| a.eligibility),
+            demand_since: since.clone(),
+            stabilization_until: until,
+            stabilization_elapsed_seconds: elapsed,
+            stabilization_remaining_seconds: remaining,
+        };
         rows.push(ShardStatus {
+            evidence: Some(evidence),
             id: id.clone(),
             configured_replicas: current,
             observed_replicas: state.observed,

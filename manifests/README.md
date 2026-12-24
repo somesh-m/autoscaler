@@ -9,7 +9,7 @@ kubectl config current-context  # expected lab context is kind-clickhouse-lab
 WATCH_NAMESPACE=clickhouse-lab cargo run --locked --quiet --bin observe-clickhouse -- analytics | jq .
 ```
 
-The controller and both read-only commands use `PROMETHEUS_URL`, defaulting to `http://localhost:9090`.
+The controller, observe-clickhouse and preview-plan use `PROMETHEUS_URL`, defaulting to `http://localhost:9090`.
 Set it to the reachable Prometheus base URL in other environments. A controller
 running inside a Pod needs an address reachable from that Pod. The client uses
 a three-second connect timeout and an eight-second overall timeout per request.
@@ -98,11 +98,205 @@ it with `cargo run --locked --quiet --bin crdgen > manifests/databaseautoscaler-
   health, active counts, queue and delay limits under `metrics.replication`.
   Missing evidence blocks reduction and successful convergence. ClickHouse
   database synchronization must be enabled for reduction. The controller
-  does not drain connections or migrate local table data.
+  drains replicas only with `trafficManagement` and never migrates local table data.
 - Each journal entry records the shard changes. A pending request is checked
   against current target identity, layout, policy and fresh measurements.
   A successful patch enters convergence. Inspect `conditions` and each
   shard's `replicationIssue` if readiness stalls.
+
+## Control client traffic
+
+Kubernetes sends Service traffic to a new replica as soon as ClickHouse answers
+`/ping`, before its data has arrived. With `spec.trafficManagement.enabled: true`
+in Apply mode, the controller sets the Pod label `autoscaling.example.io/traffic`,
+and `clickhouse-client-service.yaml` selects only Pods labelled `enabled`.
+
+- **Starting traffic.** A ready Pod is labelled `enabled` once it has the
+  Replicated and Distributed tables its serving peers share, is not read-only, is
+  within the `metrics.replication` limits and has no inserts left to fetch. Each Pod
+  is checked alone, so a rolling restart does not wait for the whole cluster.
+  `status.traffic.waiting` gives the reason a Pod is held back.
+- **Stopping traffic.** Before a reduction, the retiring replicas are labelled
+  `draining`. They are removed after two consecutive scrapes show no running query
+  and no Distributed insert waiting to be sent. Every remaining replica must
+  already be `enabled`.
+- **Timeout.** Replicas still busy after `drainTimeoutSeconds` (default 300) return
+  to service and the reduction is cancelled as `DrainTimedOut`. The controller tries
+  again after the stabilization window. Running queries are not killed.
+
+Know these limits before enabling it.
+
+- The label controls only Services that select it. Queries through a `Distributed`
+  table use the ClickHouse cluster configuration and still reach every replica. On a
+  busy cluster they can keep a retiring replica from draining. Lower
+  `max_replica_delay_for_distributed_queries` to limit reads from lagging replicas.
+- Removing an endpoint does not close open connections. A client that keeps one
+  can continue to send queries until it reconnects.
+- A replica that later falls behind stays in service. Removing it could leave no
+  replica to answer.
+- A recreated Pod has no label. It gets no Service traffic until the controller
+  is running and Prometheus has fresh evidence for it. Existing Pods keep theirs.
+- Under constant heavy ingestion a new replica can wait a long time for a scrape
+  with no queued inserts.
+
+Enable it in this order. Applying the Service first would leave it without endpoints.
+
+1. Apply the CRD and `rbac.yaml`, then start the new controller.
+2. Set `spec.trafficManagement.enabled: true` on the policy, in Apply mode.
+3. Wait until every Pod shows `enabled`.
+
+   ```sh
+   kubectl --context kind-clickhouse-lab -n clickhouse-lab get pods -l clickhouse.com/role=clickhouse-server -L autoscaling.example.io/traffic
+   ```
+
+4. Apply the Service.
+
+   ```sh
+   kubectl --context kind-clickhouse-lab apply -f manifests/clickhouse-client-service.yaml
+   ```
+
+To turn it off, first remove the label from the Service selector, then disable it in
+the policy.
+
+```sh
+kubectl --context kind-clickhouse-lab -n clickhouse-lab patch service analytics-client --type merge -p '{"spec":{"selector":{"autoscaling.example.io/traffic":null}}}'
+```
+
+## Explain a decision and inspect scaling history
+
+Build the formatter once. It reads JSON on standard input and never connects
+to the Kubernetes API or Prometheus itself.
+
+```sh
+cargo build --locked --bin explain --bin preview-plan
+kubectl --context kind-clickhouse-lab -n clickhouse-lab get databaseautoscaler analytics-autoscaler -o json | target/debug/explain
+```
+
+For a live view, the following command reads the policy every five seconds.
+
+```sh
+watch -n 5 'kubectl --context kind-clickhouse-lab -n clickhouse-lab get databaseautoscaler analytics-autoscaler -o json | target/debug/explain'
+```
+
+Before upgrading, you can preview the new output with the current kubeconfig
+context and Prometheus. This starts a new Observe evaluation without previous
+timers or journal entries. It cannot predict the live controller's remaining cooldown.
+
+```sh
+target/debug/preview-plan manifests/example-clickhouse-autoscaler.yaml | target/debug/explain
+```
+
+- `status.decision` describes the last evaluation, its action, driving shards,
+  reasons, blockers and the effective policy. Compare `observedGeneration`
+  with `metadata.generation` after a change. A waiting operation retains
+  its ID even while the live shard plan is unavailable.
+- `status.shards[].evidence` contains the total CPU, mean per replica,
+  percentage of the CPU target, rounded-up CPU demand before bounds, bounded
+  recommendation, local plan, blockers and eligibility. Compare the local
+  plan with `plannedReplicas` to see the effect of symmetric scaling.
+  A local blocker applies to that shard's own demand. Another shard can still
+  drive uniform growth. Reduction requires agreement across the shards.
+- Cooldown deadlines are calculated from the last accepted request.
+  The formatter computes the remaining wall-clock time locally. Both
+  directions have independent durations. A deadline may pass during
+  convergence. Readiness and subsequent metric checks still apply.
+- Stabilization progress uses the oldest replica scrape on that shard.
+  It starts after cooldown and advances only with fresh evidence. Falling
+  outside the threshold resets the timer. A 60-second window with 42 seconds
+  observed requires another 18 seconds of qualifying samples. The controller
+  does not update the resource every second for a countdown.
+- During convergence the adapter reports pending checks such as
+  `ConfigurationPending`, `SchemaPending` or `PodsNotReady`. Ready pods
+  alone cannot complete an operation. Replication problems appear in
+  `shards[].replicationIssue` when the topology permits sampling.
+
+Read the latest operation with its original policy and measurements.
+
+```sh
+kubectl --context kind-clickhouse-lab -n clickhouse-lab get databaseautoscaler analytics-autoscaler -o json |
+  jq '.status.operationJournal[-1] | {id,phase,direction,createdAt,reason,changes,snapshot,timeline}'
+```
+
+The journal holds the last 20 operations, including cancelled and failed
+plans. Repeated holds stay in current status. `snapshot` records the plan
+at `createdAt`. The controller revalidates demand before patching. The
+snapshot remains unchanged when the policy or observed load changes.
+`timeline.requestedAt` records confirmed acceptance. Configuration observed,
+pods ready, convergence and terminal outcome reflect the controller's first
+observations, so they may share a timestamp. Missing milestones are unknown.
+Older operations retain their original fields without reconstructed evidence.
+Deleting the policy also deletes its status and journal.
+
+## Query decision history in Loki
+
+The controller writes one JSON record per line to standard error. Set `LOKI_URL`
+to also push the records to Grafana Loki, which keeps holds, errors and operations
+after they leave the status, or after the policy is deleted. The lab manifest
+retains 30 days. It has no authentication and is reachable by any Pod in the cluster.
+
+```sh
+kubectl --context kind-clickhouse-lab apply -f manifests/loki.yaml
+kubectl --context kind-clickhouse-lab -n monitoring rollout status statefulset/loki
+kubectl --context kind-clickhouse-lab -n monitoring port-forward svc/loki 3100:3100
+```
+
+Start the controller with the forwarded address. Inside the cluster use
+`http://loki.monitoring:3100`.
+
+```sh
+LOKI_URL=http://localhost:3100 WATCH_NAMESPACE=clickhouse-lab cargo run --locked --bin clickhouse-autoscaler
+```
+
+Grafana discovers the Loki data source from the manifest. Run these in Explore.
+
+```logql
+# Every decision, or only the ones held back by a given gate
+{app="clickhouse-autoscaler", autoscaler="analytics-autoscaler", event="decision"} | json
+{app="clickhouse-autoscaler", event="decision"} |= "ScaleUpStabilizing"
+
+# Full timeline of one operation. Use an id from status.operationJournal
+{app="clickhouse-autoscaler"} |= "OPERATION_ID"
+
+# Failures
+{app="clickhouse-autoscaler", level="error"} | json
+```
+
+| `event` | Written when |
+| --- | --- |
+| `decision` | An evaluation changes the status, normally once per new CPU scrape. Holds the decision, policy, timers, blockers and shard evidence |
+| `operation` | An operation is planned or changes. Holds the complete journal entry with its snapshot and timeline |
+| `scale_request_accepted` | Kubernetes accepts the replica patch, before the status write |
+| `scaling_warning` | Table inventory reports a risk for the change |
+| `traffic_error` | Traffic labels could not be evaluated. Scaling continues |
+| `reconcile_error` | A reconciliation fails. Holds the attempt and retry delay |
+| `controller_started`, `controller_stopped`, `controller_stream_error` | Process lifecycle |
+
+`persisted: false` means the status write failed, so the controller will evaluate
+again and that plan is not in the journal. An evaluation that changes nothing is
+not logged.
+
+`namespace`, `autoscaler`, `event` and `level` are Loki labels. Filter other fields,
+including `operationId`, in the query.
+
+Loki is not needed for scaling. During an outage the controller retries and holds
+up to 4096 records in memory. Later records are then missing from Loki, and
+`log_records_dropped` reports how many. A crash loses unsent records. Standard
+error has all of them, and `status` remains the source of truth for the latest
+decision and last 20 operations.
+
+To test against a Loki instance with fake Kubernetes and Prometheus adapters, run
+
+```sh
+LOKI_URL=http://localhost:3100 cargo test --locked --lib live_loki -- --ignored
+```
+
+### Upgrade order
+
+Update the generated CRD before running the new controller so the API server
+keeps the new status fields. Preserve existing policies and stop the old
+controller before starting its replacement. Check the policy mode before
+starting a controller. The checked-in lab example enables real scale-up.
+There is no need to reapply the example to upgrade an existing policy.
 
 ## Inspect the table inventory
 
@@ -114,7 +308,8 @@ WATCH_NAMESPACE=clickhouse-lab cargo run --locked --quiet --bin observe-clickhou
 ```
 
 The sidecar supplies `ch_sidecar_table_info` through Prometheus. The autoscaler
-no longer sends SQL to ClickHouse. Its Role only needs to list Pods, read
+no longer sends SQL to ClickHouse. Its Role only needs to list Pods, patch
+their labels when `trafficManagement` is enabled, read
 and patch the target cluster, watch and list policies and patch their status.
 Existing installations should update the Role from `rbac.yaml` to remove
 the old Secret and Service proxy grants.

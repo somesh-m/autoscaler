@@ -14,6 +14,35 @@ pub struct ReplicaScaling {
     pub strategy: Strategy,
 }
 
+/// Label Pods with `autoscaling.example.io/traffic` so that a Service selecting
+/// `enabled` reaches only replicas that have caught up. Only acts in Apply mode.
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TrafficSpec {
+    #[serde(default)]
+    pub enabled: bool,
+    /// A replica still busy after this returns to service and the reduction is cancelled.
+    #[serde(default = "three_hundred")]
+    #[schemars(with = "i32", range(min = 30, max = 86400))]
+    pub drain_timeout_seconds: u32,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrafficStatus {
+    pub enabled: Vec<String>,
+    pub draining: Vec<String>,
+    /// Ready Pods that receive no Service traffic yet.
+    pub waiting: Vec<TrafficBlocker>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrafficBlocker {
+    pub pod: String,
+    pub reason: String,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ScaleUpSpec {
@@ -151,6 +180,9 @@ pub(super) fn hundred() -> u32 {
 pub(super) fn two() -> f64 {
     2.
 }
+fn three_hundred() -> u32 {
+    300
+}
 fn five_hundred() -> u32 {
     500
 }
@@ -162,6 +194,7 @@ macro_rules! defaults {
     })+};
 }
 defaults!(
+    TrafficSpec,
     AnalysisSpec,
     WorkloadSpec,
     LatencySpec,
@@ -222,6 +255,10 @@ impl DatabaseAutoscalerSpec {
             "invalid analysis thresholds"
         );
         ensure!(
+            (30..=86400).contains(&self.traffic_management.drain_timeout_seconds),
+            "trafficManagement.drainTimeoutSeconds must be between 30 and 86400"
+        );
+        ensure!(
             a.enabled || a.mode == AnalysisMode::Advisory,
             "workloadAnalysis.mode Enforce requires enabled: true"
         );
@@ -266,6 +303,7 @@ pub struct WorkloadAnalysis {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ShardStatus {
+    pub evidence: Option<ShardEvidence>,
     pub id: String,
     #[schemars(with = "i32")]
     pub configured_replicas: u32,

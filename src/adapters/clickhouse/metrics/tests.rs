@@ -6,6 +6,7 @@ fn target() -> MetricTarget {
         pods.insert(
             format!("pod-{i}"),
             PodIdentity {
+                uid: None,
                 ip: format!("10.0.0.{i}"),
                 started_at: 100,
                 labels: BTreeMap::from([

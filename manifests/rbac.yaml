@@ -21,7 +21,8 @@ rules:
   verbs: ["get", "patch"]
 - apiGroups: [""]
   resources: ["pods"]
-  verbs: ["list"]
+  # Patch is needed only for spec.trafficManagement, to set the traffic label.
+  verbs: ["list", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

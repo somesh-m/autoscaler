@@ -1,0 +1,21 @@
+# Client entry point that reaches only replicas the autoscaler has admitted.
+# Apply it only after Pods carry the traffic label, or it has no endpoints.
+# See "Control client traffic" in README.md.
+apiVersion: v1
+kind: Service
+metadata:
+  name: analytics-client
+  namespace: clickhouse-lab
+spec:
+  type: ClusterIP
+  selector:
+    app: analytics-clickhouse
+    clickhouse.com/role: clickhouse-server
+    autoscaling.example.io/traffic: enabled
+  ports:
+  - name: native
+    port: 9000
+    targetPort: 9000
+  - name: http
+    port: 8123
+    targetPort: 8123

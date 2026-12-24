@@ -53,9 +53,13 @@ spec:
     dominantWorkloadThresholdPercent: 70
     minAttributionCoveragePercent: 80
   scaleDown:
-    enabled: false
+    enabled: true
     stabilizationWindowSeconds: 60
     cooldownSeconds: 60
+  # Admits and drains Pods behind clickhouse-client-service.yaml.
+  trafficManagement:
+    enabled: true
+    drainTimeoutSeconds: 300
   scheduledScaling:
     enabled: false
     windows:
