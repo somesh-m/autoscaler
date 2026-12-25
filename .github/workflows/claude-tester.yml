@@ -1,0 +1,39 @@
+name: Claude Autoscaler Tester
+
+on:
+  push:
+    branches: [master, develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install agent skills
+        run: |
+          mkdir -p .claude/skills
+          cp -r .agents/skills/. .claude/skills/
+
+      - name: Execute tester agent
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: |
+            Use the autoscaler-tester skill.
+            Inspect the latest code changes.
+            Execute relevant regression tests.
+            Identify missing test coverage.
+            Report pass/fail verdicts with evidence.
+            Do not modify production code.
+          claude_args: |
+            --max-turns 20
+
